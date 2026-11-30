@@ -27,13 +27,21 @@ class FireflyClient:
             },
         )
 
+    @staticmethod
+    def _write_reference(method: str, payload) -> str | None:
+        """The ``external_id`` of the movement a write sends (what ties a failure to its inbox item or ledger edit)."""
+        if method == "GET" or not isinstance(payload, dict):
+            return None
+        return next((str(split["external_id"]) for split in payload.get("transactions") or () if isinstance(split, dict) and split.get("external_id")), None)
+
     async def _request(self, method: str, path: str, **kwargs) -> dict:
         operation = f"{method} {path.split('?')[0]}"
+        reference = self._write_reference(method, kwargs.get("json"))
         token = self.settings.firefly_api_token.get_secret_value()
         try:
             response = await self._client.request(method, path, **kwargs)
         except httpx.RequestError as exc:
-            error_log.record("firefly", operation, "Firefly network request failed", exc=exc, scrub=(token,))
+            error_log.record("firefly", operation, "Firefly network request failed", exc=exc, scrub=(token,), correlation_id=reference)
             raise FireflyError("Firefly network request failed") from exc
         if 400 <= response.status_code < 500 and response.status_code != 429:
             try:
@@ -45,11 +53,11 @@ class FireflyClient:
                 message = "Request rejected"
             if token:
                 message = message.replace(token, "[redacted]")
-            if response.status_code != 404:  # a missing id is an expected answer (``get_transaction``), not a failure
-                error_log.record("firefly", operation, f"Firefly {response.status_code}", exc_type="PermanentError", status_code=response.status_code, body=response.text, scrub=(token,))
+            if response.status_code != 404 or method in error_log.WRITE_METHODS:
+                error_log.record("firefly", operation, f"Firefly {response.status_code}", exc_type="PermanentError", status_code=response.status_code, body=response.text, scrub=(token,), correlation_id=reference)
             raise PermanentError(f"Firefly {response.status_code}: {message[:1500]}")
         if response.is_error:
-            error_log.record("firefly", operation, f"Firefly temporarily unavailable ({response.status_code})", exc_type="FireflyError", status_code=response.status_code, body=response.text, scrub=(token,))
+            error_log.record("firefly", operation, f"Firefly temporarily unavailable ({response.status_code})", exc_type="FireflyError", status_code=response.status_code, body=response.text, scrub=(token,), correlation_id=reference)
             raise FireflyError(f"Firefly temporarily unavailable ({response.status_code})")
         return response.json() if response.content else {}
 

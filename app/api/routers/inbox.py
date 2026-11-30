@@ -242,7 +242,7 @@ async def discard_ai_suggestion(suggestion_id: int, db: DB, principal: ReviewPri
 
 
 @router.get("/inbox/{item_id}")
-async def inbox_detail(item_id: int, db: DB, principal: ReadPrincipal, include_raw: bool = False):
+async def inbox_detail(item_id: int, db: DB, principal: ReadPrincipal, include_raw: bool = False, compact: bool = False):
     if include_raw and not principal.allows("review"):
         raise HTTPException(403, "include_raw requires review scope")
     item = await get_item(db, item_id)
@@ -250,7 +250,7 @@ async def inbox_detail(item_id: int, db: DB, principal: ReadPrincipal, include_r
         # The read itself is audited (never its content).
         await audit.record(db, action="inbox.raw_view", target_type="inbox_item", target_id=item.id, principal=principal)
         await db.commit()
-    return item_data(item, redacted_raw=True, include_raw=include_raw)
+    return item_data(item, redacted_raw=True, include_raw=include_raw, compact_raw=compact)
 
 
 @router.post("/inbox/{item_id}/reprocess")

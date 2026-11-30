@@ -505,8 +505,12 @@ class Processor:
             return None
         # An own-account transfer keeps both accounts on the row; hand them back as the counterparty hint.
         both = " ".join(filter(None, (item.asset_account, item.destination_account))) if item.transaction_type == "transfer" else None
+        # A converted USD movement keeps its stated amount in ``foreign_*``: that, not the COP figure the TRM produced, is what the
+        # message says, so a re-decision checks (and converts) the original again instead of looking for the COP figure in the text.
+        converted = item.foreign_amount is not None and item.foreign_currency == "USD" and (item.currency or "COP") == "COP"
         return Extraction(
-            kind=kind, amount=item.amount, currency=item.currency or "COP", merchant=item.merchant, account_hint=item.asset_account,
+            kind=kind, amount=item.foreign_amount if converted else item.amount, currency="USD" if converted else item.currency or "COP",
+            merchant=item.merchant, account_hint=item.asset_account,
             counterparty_hint=both, template_id=item.template_id or "unknown",
         )
 
@@ -613,7 +617,7 @@ class Processor:
         if extraction.kind == "review":
             reasons.append(llm_reason or "parser requests review")
         if item.method == "llm":
-            reasons.extend(verify_llm(text, extraction))
+            reasons.extend(verify_llm(subject + "\n" + text, extraction))  # the model saw both; the amount may sit in the subject
             if extraction.summary and item.source == "email":
                 self._summaries[item.id] = extraction.summary
         reasons.extend(pse.check(subject + "\n" + text, extraction.kind))

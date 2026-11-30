@@ -315,6 +315,7 @@ class ServerError(Base):
     exc_type: Mapped[str | None] = mapped_column(String(100))
     status_code: Mapped[int | None] = mapped_column(Integer)
     response_body: Mapped[str | None] = mapped_column(Text)
+    correlation_id: Mapped[str | None] = mapped_column(String(100), index=True)
 
 
 # --- ServerAiInsights ---

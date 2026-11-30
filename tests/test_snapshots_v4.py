@@ -700,3 +700,74 @@ async def test_errors_endpoint_filters_pages_and_requires_review(client, db):
     assert (await client.get(url, headers=auth(reader))).status_code == 403
     assert (await client.get(url, headers=auth(reviewer))).status_code == 200
     assert (await client.get(url, headers=PHONE)).status_code == 403
+
+
+async def test_firefly_write_failures_keep_the_external_id_as_correlation(errlog):
+    sms_ref = "fa:sms:" + "ab12" * 16  # 64 hex characters: the generic token masking must not eat a correlation id
+
+    def handler(request):
+        if request.method == "POST":
+            return httpx.Response(422, json={"message": "The given data was invalid.", "errors": {"transactions.0.description": ["x"]}})
+        if request.method == "PUT":
+            raise httpx.ConnectError("refused")
+        return httpx.Response(503, text="down")
+
+    client = firefly_client(handler)
+    with pytest.raises(PermanentError):
+        await client.create_transaction({"transactions": [{"description": "d", "external_id": sms_ref}]})
+    with pytest.raises(FireflyError):
+        await client.update_transaction("9", {"transactions": [{"external_id": "ledger:abc-123 \n<script>"}]})
+    with pytest.raises(FireflyError):
+        await client.delete_transaction("9")
+    with pytest.raises(FireflyError):
+        await client.accounts()
+    create, update, delete, read = pending()
+    assert create["correlation_id"] == sms_ref
+    assert update["correlation_id"] == "ledger:abc-123script"
+    assert delete["correlation_id"] is None and read["correlation_id"] is None
+    await client.close()
+
+
+async def test_firefly_writes_endpoint_is_structured_filterable_and_never_returns_the_body(client, db):
+    base = now_utc()
+    rows = [
+        ServerError(
+            component="firefly", operation="POST transactions", message="Firefly 422", exc_type="PermanentError", status_code=422, at=base - timedelta(minutes=5),
+            correlation_id="fa:mail:gmail:7:42",
+            response_body='{"message": "The given data was invalid.", "errors": {"transactions.0.description": ["Pagaste en la tienda secreta del barrio central"]}}',
+        ),
+        ServerError(
+            component="firefly", operation="PUT transactions/9", message="Firefly temporarily unavailable (503)", exc_type="FireflyError", status_code=503,
+            at=base - timedelta(minutes=4), response_body="Service Unavailable",
+        ),
+        ServerError(component="firefly", operation="GET accounts", message="Firefly temporarily unavailable (503)", exc_type="FireflyError", status_code=503, at=base - timedelta(minutes=3)),
+        ServerError(component="llm", operation="POST chat", message="m", status_code=500, at=base - timedelta(minutes=2)),
+        ServerError(
+            component="firefly", operation="DELETE transactions/3", message="Firefly network request failed", exc_type="ConnectError",
+            at=base - timedelta(minutes=1), correlation_id="ledger:77",
+        ),
+    ]
+    db.add_all(rows)
+    await db.commit()
+    url = f"{API}/system/errors/firefly-writes"
+    everything = (await client.get(url, headers=ADMIN)).json()
+    assert everything["total"] == 3 and [item["operation"] for item in everything["items"]] == ["DELETE transactions/3", "PUT transactions/9", "POST transactions"]
+    network, upstream, rejected = everything["items"]
+    assert (network["failure"], network["retryable"], network["status_code"], network["correlation_id"]) == ("network", True, None, "ledger:77")
+    assert (upstream["failure"], upstream["retryable"], upstream["method"], upstream["path"]) == ("upstream", True, "PUT", "transactions/9")
+    assert (rejected["failure"], rejected["retryable"], rejected["correlation_id"]) == ("validation", False, "fa:mail:gmail:7:42")
+    assert rejected["error"] == "The given data was invalid." and rejected["rejected_fields"] == ["transactions.0.description"]
+    assert all("response_body" not in item and "secreta" not in str(item) for item in everything["items"])
+
+    def operations(**params):
+        return client.get(url, headers=ADMIN, params=params)
+
+    assert [item["operation"] for item in (await operations(status_code=503)).json()["items"]] == ["PUT transactions/9"]
+    assert [item["id"] for item in (await operations(correlation_id="fa:mail:gmail:7:42")).json()["items"]] == [rejected["id"]]
+    assert [item["operation"] for item in (await operations(operation="PUT")).json()["items"]] == ["PUT transactions/9"]
+    assert (await operations(operation="%")).json()["total"] == 0  # a prefix, never a LIKE pattern
+    assert (await operations(status_code=99)).status_code == 422
+    reader = (await enroll_key(client, ["read"]))["key"]
+    reviewer = (await enroll_key(client, ["review"]))["key"]
+    assert (await client.get(url, headers=auth(reader))).status_code == 403
+    assert (await client.get(url, headers=auth(reviewer))).status_code == 200

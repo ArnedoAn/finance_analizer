@@ -185,6 +185,52 @@ def test_verify_rejects_hallucinated_amount_direction_and_merchant():
     assert verify_llm("Pagaste $5.000 en CAFÉ CENTRAL", extraction(merchant="cafe central")) == []
 
 
+@pytest.mark.parametrize("text", [
+    "Pagaste $5.000.", "Pagaste $5.000, en TIENDA", "Pagaste $ 5.000 en TIENDA.", "Pagaste $5.000,00 en TIENDA",
+    "Pagaste $5,000.00 en TIENDA", "Pagaste 5000 pesos en TIENDA", "Compra por $5.000 en TIENDA. Saldo: $5.000",
+    "Pagaste ($5.000) en TIENDA\nSaldo disponible: $120.000",
+])
+def test_verify_accepts_an_amount_the_text_states_whatever_its_punctuation(text):
+    assert "amount_not_in_text" not in verify_llm(text, extraction())
+
+
+@pytest.mark.parametrize("text", [
+    "Pagaste $15.000 en TIENDA. Saldo disponible: $5.000",
+    "Pagaste $15.000 en TIENDA. Nuevo saldo $ 5.000",
+    "Pagaste $15.000 en TIENDA. Cupo disponible $5.000",
+    "Pagaste $60.000 en TIENDA en 12 cuotas de $5.000",
+    "Pagaste $15.000 en TIENDA. Ref. 5000",
+    "Pagaste $15.000 en TIENDA. CUS: 5000",
+    "Pagaste $15.000 en TIENDA con tarjeta ***5000",
+    "Pagaste $15.000 en TIENDA el 5000-11-05",
+    "Pagaste $15.000 en TIENDA a las 12:5000",
+    "Pagaste $15.000 en TIENDA. Tasa 5.000%",
+    "Pagaste $15.000 en TIENDA. Pedido 5000X",
+    "Pagaste $1.5000 en TIENDA",
+    "Pagaste $50.000 en TIENDA",
+    "Pagaste US$ 5.000 en TIENDA",
+    "Pagaste $5.000.000 en TIENDA",
+])
+def test_verify_does_not_take_balances_references_or_look_alikes_for_the_movement(text):
+    assert "amount_not_in_text" in verify_llm(text, extraction())
+
+
+def test_verify_currency_formats_never_cross():
+    usd = lambda amount: extraction(currency="USD", amount=Decimal(amount), merchant="STEAM")  # noqa: E731
+    assert "amount_not_in_text" not in verify_llm("Compraste US$ 20.00 en STEAM", usd("20.00"))
+    assert "amount_not_in_text" not in verify_llm("Compraste 20.00 USD en STEAM", usd("20.00"))
+    assert "amount_not_in_text" not in verify_llm("Compraste USD 1,234.50 en STEAM", usd("1234.50"))
+    assert "amount_not_in_text" not in verify_llm("Compraste US$ 1.234,56 en STEAM", usd("1234.56"))
+    assert "amount_not_in_text" in verify_llm("Compraste $20.00 en STEAM", usd("20.00"))  # a bare $ is pesos
+    assert "amount_not_in_text" in verify_llm("Compraste US$ 1.500 en STEAM", usd("1.50"))  # 1.500 is not 1,50
+    assert "amount_not_in_text" in verify_llm("Compraste US$ 20.00 en STEAM", usd("2000.00"))
+    cop = lambda amount: extraction(amount=Decimal(amount))  # noqa: E731
+    assert "amount_not_in_text" not in verify_llm("Pagaste $1.234,56 en TIENDA", cop("1234.56"))
+    assert "amount_not_in_text" in verify_llm("Pagaste $1,500 en TIENDA", cop("1500.00"))  # thousands or decimals? never guessed
+    assert "amount_not_in_text" in verify_llm("Pagaste $1.500 en TIENDA", cop("1.50"))
+    assert "amount_not_in_text" in verify_llm("Pagaste US$ 5 en TIENDA", cop("5.00"))
+
+
 def test_compact_limits_untrusted_data():
     assert _compact("x" * 12000) == "x" * 4000
     assert _compact("Compra\n--\nsecret footer") == "Compra"

@@ -317,24 +317,63 @@ class LLMClient:
         await self._client.aclose()
 
 
+def _folded(text: str) -> str:
+    return "".join(c for c in unicodedata.normalize("NFKD", text.casefold()) if not unicodedata.combining(c))
+
+
 def _normalized(text: str) -> str:
-    return " ".join("".join(c for c in unicodedata.normalize("NFKD", text.casefold())
-                           if not unicodedata.combining(c)).split())
+    return " ".join(_folded(text).split())
+
+
+# A candidate amount in the message: not glued to letters or to another number's separators (dates, times, phones,
+# masked «*1234» tails) and not a percentage. A sentence's closing «.» or «,» does not belong to the number.
+_NUMBER = re.compile(r"(?<!\w)(?<!\d[.,\-/:])(?<!\*)\d+(?:[.,]\d+)*(?!\w|[.,]\d|[\-/:]\d|\s*%)")
+# Spanish decimal comma («1.234,56», «12,50»): the comma is followed by one or two digits, so it cannot be a thousands mark.
+_DECIMAL_COMMA = re.compile(r"(?:0|[1-9]\d{0,2}(?:\.\d{3})+|[1-9]\d*),\d{1,2}")
+# What labels a figure that is NOT the movement: balances, available credit, installment size, references and codes.
+_NOT_THE_MOVEMENT = re.compile(
+    r"(?:\b(?:nuevo\s+)?saldo(?:\s+(?:actual|disponible|anterior|final|total|nuevo|restante|inicial|pendiente"
+    r"|en\s+(?:tu\s+)?cuenta|de\s+(?:la|tu)\s+cuenta))?\b|\bdisponible\b"
+    r"|\bcupo(?:\s+(?:disponible|total|utilizado|actual))?\b|\bcuotas?\s+(?:de|por)\b"
+    r"|\b(?:referencia|ref|cus|nit|nro|numero|aprobacion|autorizacion|terminacion)\b\.?)"
+    r"\s*[:#\-]?\s*(?:(?:us\s?\$|usd|cop|\$)\s*)?$"
+)
+_USD_BEFORE = re.compile(r"(?:\bus\s?\$|\busd|\bu\$s|\bdolares?)\s*(?:\$\s*)?$")
+_USD_AFTER = re.compile(r"\s*(?:usd\b|dolares?\b|dolar\b|us\$)")
+
+
+def _amounts_in(text: str, currency: str) -> set[Decimal]:
+    """Amounts the message states as money in ``currency``; evidence comes from the text only, never from the extraction.
+
+    A figure labelled as balance, credit line, installment or reference is not the movement. USD needs a USD marker
+    next to the figure and COP must not carry one, so «US$ 5» never backs a COP 5 and a bare «$ 20» never backs 20 USD.
+    """
+    found = set()
+    for match in _NUMBER.finditer(text):
+        before = _folded(text[max(0, match.start() - 48):match.start()])
+        if _NOT_THE_MOVEMENT.search(before):
+            continue
+        usd = bool(_USD_BEFORE.search(before) or _USD_AFTER.match(_folded(text[match.end():match.end() + 16])))
+        if usd != (currency == "USD"):
+            continue
+        raw = match.group()
+        try:
+            found.add(parse_amount(raw, currency))
+        except ValueError:
+            if _DECIMAL_COMMA.fullmatch(raw) and (value := Decimal(raw.replace(".", "").replace(",", "."))) > 0:
+                found.add(value.quantize(Decimal("0.01")))
+    return found
 
 
 def verify_llm(text: str, extraction: Extraction) -> list[str]:
-    """Deterministic evidence checks; every discrepancy requires human review."""
+    """Deterministic evidence checks; every discrepancy requires human review.
+
+    ``text`` is everything the model was shown (subject and body, unredacted); the amount must be stated in it.
+    """
     problems = []
     normalized = _normalized(text)
-    if extraction.amount is not None:
-        amounts = []
-        for match in re.finditer(r"(?<![\w.,])\d+(?:[.,]\d+)*(?![\w.,])", text):
-            try:
-                amounts.append(parse_amount(match.group(), extraction.currency))
-            except ValueError:
-                continue
-        if extraction.amount not in amounts:
-            problems.append("amount_not_in_text")
+    if extraction.amount is not None and extraction.amount not in _amounts_in(text, extraction.currency):
+        problems.append("amount_not_in_text")
     outgoing = bool(re.search(r"\b(pagaste|compraste|compra|pago|retiraste|enviaste|debito)\b", normalized))
     incoming = bool(re.search(r"\b(recibiste|abono|ingreso|consignacion|deposito)\b", normalized))
     refund = bool(re.search(r"\b(revers\w*|devolucion|reembolso|anul\w*)\b", normalized))

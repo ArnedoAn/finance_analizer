@@ -369,3 +369,61 @@ async def test_reading_the_raw_text_is_audited_without_the_content(client, servi
     assert entry["target_type"] == "inbox_item" and entry["target_id"] == str(item_id)
     assert entry["actor"] == "reviewer" and entry["device_id"] == reviewer_id
     assert "token-ultra-secreto" not in json.dumps(entry) and "1234567890123" not in json.dumps(entry)
+
+
+# --- compact detail (opt-in) -----------------------------------------------------------------------
+
+EMAIL = "\n".join(
+    ["Hola,", "", "", "Publicidad de temporada " * 20, "Compra en SUPERMERCADO CENTRAL por $12.000,00", "Cuenta 0550012345678 debitada"]
+    + [f"Linea de relleno numero {n} sin datos" for n in range(60)]
+    + ["Este correo es informativo, no responda este mensaje."]
+)
+
+
+async def test_compact_detail_keeps_default_and_full_redacted_text_on_demand(client, service, db):
+    reader, _ = await device(db, "reader", ["read"])
+    item = await make(service, source="email", raw_text=EMAIL)
+    url = f"/api/v1/inbox/{item.id}"
+
+    full = (await client.get(url, headers=reader)).json()
+    assert "raw_text_truncated" not in full and "raw_text" not in full
+    assert full["raw_text_redacted"].count("Linea de relleno") == 60 and "0550012345678" not in full["raw_text_redacted"]
+    assert (await client.get(url, headers=reader, params={"compact": "false"})).json() == full
+
+    response = await client.get(url, headers=reader, params={"compact": "true"})
+    assert response.status_code == 200
+    compact = response.json()
+    excerpt = compact["raw_text_redacted"]
+    assert compact["raw_text_truncated"] is True and "raw_text" not in compact
+    assert "SUPERMERCADO CENTRAL" in excerpt and "[CUENTA-5678]" in excerpt
+    assert "relleno" not in excerpt and "no responda" not in excerpt and "0550012345678" not in excerpt
+    assert len(excerpt) <= 401 and len(response.content) < len(json.dumps(full).encode()) // 2
+    assert {key: value for key, value in compact.items() if key not in ("raw_text_redacted", "raw_text_truncated")} == {
+        key: value for key, value in full.items() if key != "raw_text_redacted"
+    }
+
+
+async def test_compact_detail_is_not_truncated_when_the_text_is_short_or_missing(client, service):
+    short = await make(service, raw_text="Compra en SUPERMERCADO CENTRAL por $12.000,00")
+    short_id = short.id
+    empty = await make(service, raw_text=None)
+    empty_id = empty.id
+    one = (await client.get(f"/api/v1/inbox/{short_id}", headers=ADMIN, params={"compact": "true"})).json()
+    assert one["raw_text_redacted"] == "Compra en SUPERMERCADO CENTRAL por $12.000,00" and one["raw_text_truncated"] is False
+    none = (await client.get(f"/api/v1/inbox/{empty_id}", headers=ADMIN, params={"compact": "true"})).json()
+    assert none["raw_text_redacted"] is None and none["raw_text_truncated"] is False
+
+
+async def test_compact_never_widens_include_raw_permission_or_audit(client, service, db):
+    reviewer, _ = await device(db, "reviewer", ["read", "review"])
+    reader, _ = await device(db, "reader", ["read"])
+    item = await make(service, source="email", raw_text=EMAIL)
+    url = f"/api/v1/inbox/{item.id}"
+
+    assert (await client.get(url, headers=reader, params={"compact": "true", "include_raw": "true"})).status_code == 403
+    assert (await client.get(url, headers=reader, params={"compact": "true"})).status_code == 200
+    assert (await audit_entries(client, "inbox.raw_view"))["total"] == 0
+
+    both = (await client.get(url, headers=reviewer, params={"compact": "true", "include_raw": "true"})).json()
+    assert both["raw_text"] == EMAIL and both["raw_text_truncated"] is True
+    assert (await audit_entries(client, "inbox.raw_view"))["total"] == 1

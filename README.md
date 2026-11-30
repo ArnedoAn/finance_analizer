@@ -97,7 +97,7 @@ Todas las rutas requieren `X-API-Key` salvo `/health/live`, `/health/ready`, `PO
 | POST | `/alerts/{id}/ack` | Marca el aviso como visto (`read`) |
 | POST | `/transactions/manual` | Registro idempotente con `client_ref` obligatorio |
 | GET | `/inbox?status=&source=&method=&limit=&offset=` | `{items,total}`, sin cuerpo |
-| GET | `/inbox/{id}` | Detalle sin texto crudo por defecto; `?include_raw=true` es opt-in explícito para raw_text |
+| GET | `/inbox/{id}` | Detalle sin texto crudo por defecto; `?include_raw=true` es opt-in explícito para raw_text; `?compact=true` es opt-in para un extracto redactado (`raw_text_truncated`) sin cambiar permisos |
 | POST | `/inbox/{id}/approve`, `/inbox/{id}/reject` | Resolver revisión; approve acepta correcciones |
 | PATCH | `/inbox/{id}` | Corregir creado y actualizar Firefly |
 | POST | `/inbox/{id}/void` | Eliminar en Firefly y marcar voided |

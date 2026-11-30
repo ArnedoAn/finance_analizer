@@ -183,6 +183,36 @@ async def test_cop_movements_never_touch_the_trm(service, extraction, soda, monk
     assert soda.calls == []
 
 
+async def test_reevaluating_a_converted_usd_llm_row_checks_the_usd_amount_in_the_text(service, extraction, soda, monkeypatch):
+    from app.services import flags
+
+    monkeypatch.setattr(pipeline, "parse", lambda *args, **kwargs: None)
+    service.llm.analyze.return_value = replace(extraction, template_id="llm:test", currency="USD", amount=Decimal("20.00"), merchant="STEAM")
+    await flags.set_policy(service.session, False, Decimal("2000000"))
+    held = await service.process(await pending(service, raw_text="Compraste US$ 20.00 en STEAM"))
+    assert held.status == "needs_review" and "amount_not_in_text" not in held.review_reason
+    assert (held.amount, held.currency, held.foreign_amount) == (Decimal("79010.00"), "COP", Decimal("20.00"))
+    await flags.set_policy(service.session, True, Decimal("2000000"))
+    again = await service.process(held, reevaluate=True)
+    assert again.status == "created", again.review_reason
+    assert (again.amount, again.foreign_amount) == (Decimal("79010.00"), Decimal("20.00"))
+    service.llm.analyze.assert_awaited_once()
+
+
+async def test_a_usd_row_whose_text_only_has_a_bare_dollar_sign_stays_in_review(service, extraction, soda, monkeypatch):
+    monkeypatch.setattr(pipeline, "parse", lambda *args, **kwargs: None)
+    service.llm.analyze.return_value = replace(extraction, template_id="llm:test", currency="USD", amount=Decimal("20.00"), merchant="STEAM")
+    row = await service.process(await pending(service, raw_text="Compraste $20.00 en STEAM"))
+    assert row.status == "needs_review" and "amount_not_in_text" in row.review_reason
+
+
+async def test_the_amount_may_be_stated_only_in_the_subject_the_model_saw(service, extraction, monkeypatch):
+    monkeypatch.setattr(pipeline, "parse", lambda *args, **kwargs: None)
+    service.llm.analyze.return_value = replace(extraction, template_id="llm:test")
+    row = await service.process(await pending(service, subject_or_title="Compraste $12.000", raw_text="Comercio: SUPERMERCADO CENTRAL"))
+    assert row.status == "created", row.review_reason
+
+
 # --- incomes ----------------------------------------------------------------------------------------------------------
 
 SALARY = {"name": "Salario", "kind": "fixed", "currency": "COP", "amount": "1500000.00", "day_of_month": 30, "match": ["EMPRESA SAS"]}

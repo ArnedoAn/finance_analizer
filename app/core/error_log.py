@@ -17,8 +17,13 @@ text given to the LLM, which a provider may echo) are removed, and quoted fragme
 
 Nothing is stored until ``install`` supplies a session opener (``app.main`` does it at startup), so tests and
 scripts never write errors anywhere by accident.
+
+Failed Firefly writes also keep ``correlation_id`` (the ``external_id`` of the movement sent, which is ``fa:<source_ref>`` for
+an inbox item or ``ledger:<ref>`` for a manual one; ``None`` when the request carried none). ``write_failure_data`` is the
+structured, body-free view served by ``GET /system/errors/firefly-writes``.
 """
 import asyncio
+import json
 import logging
 import re
 from collections import deque
@@ -32,9 +37,15 @@ MAX_BODY = 4096
 MAX_MESSAGE = 500
 MAX_QUOTED = 80
 COMPONENTS = ("cycle", "mailbox", "llm", "firefly", "backup", "api", "server")
+MAX_CORRELATION = 100
+WRITE_METHODS = ("POST", "PUT", "PATCH", "DELETE")
 
 _RAW_BODY_LIMIT = 65536
 _MIN_SECRET = 4
+_REF_UNSAFE = re.compile(r"[^\w:.\-]")
+_FIELD_NAME = re.compile(r"[\w.\[\]-]{1,60}")
+_MAX_FIELDS = 10
+_MAX_REASON = 200
 _SECRET_PATTERNS = (
     (re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{6,}"), r"\1 [redacted]"),
     (re.compile(
@@ -109,8 +120,20 @@ def component_for(logger_name: str) -> str:
     return "server"
 
 
+def correlation_ref(value) -> str | None:
+    """A system identifier (a Firefly ``external_id`` such as ``fa:sms:<hash>`` or ``ledger:<uuid>``) kept as stored.
+
+    Not free text, so it does not go through ``redact`` (that would turn long digit runs into placeholders and break the
+    correlation): configured secrets are removed and everything outside ``[\\w:.-]`` is dropped.
+    """
+    text = str(value) if value not in (None, "") else ""
+    for secret in _secrets():
+        text = text.replace(secret, "")
+    return _REF_UNSAFE.sub("", text)[:MAX_CORRELATION] or None
+
+
 def record(component: str, operation: str, message: str = "", *, exc: BaseException | None = None,
-           status_code: int | None = None, body=None, exc_type: str | None = None, scrub=()) -> None:
+           status_code: int | None = None, body=None, exc_type: str | None = None, scrub=(), correlation_id=None) -> None:
     """Queue one error. Synchronous, thread-safe enough for the logging handler, and it never raises."""
     try:
         if _opener is None:
@@ -125,6 +148,7 @@ def record(component: str, operation: str, message: str = "", *, exc: BaseExcept
             "exc_type": re.sub(r"[^\w.]", "", name)[:100] if name else None,
             "status_code": status_code if isinstance(status_code, int) and not isinstance(status_code, bool) else None,
             "response_body": sanitize(body, MAX_BODY, scrub) if body not in (None, "") else None,
+            "correlation_id": correlation_ref(correlation_id),
         })
         _schedule()
     except Exception:  # recording an error must never produce another one
@@ -203,9 +227,11 @@ async def purge(session, now: datetime | None = None) -> int:
     return removed + await trim(session)
 
 
-async def entries(session, *, since: datetime | None = None, component: str | None = None, limit: int = 50, offset: int = 0):
-    """Newest first: ``(rows, total)``."""
-    from sqlalchemy import func, select
+async def entries(session, *, since: datetime | None = None, component: str | None = None, limit: int = 50, offset: int = 0,
+                  status_code: int | None = None, correlation_id: str | None = None, operation: str | None = None,
+                  writes_only: bool = False):
+    """Newest first: ``(rows, total)``. ``operation`` is a prefix (``POST transactions``); ``writes_only`` keeps POST/PUT/PATCH/DELETE."""
+    from sqlalchemy import func, or_, select
 
     from app.db.models import ServerError
 
@@ -215,6 +241,14 @@ async def entries(session, *, since: datetime | None = None, component: str | No
         query = query.where(ServerError.at >= since)
     if component:
         query = query.where(ServerError.component == component)
+    if status_code is not None:
+        query = query.where(ServerError.status_code == status_code)
+    if correlation_id:
+        query = query.where(ServerError.correlation_id == correlation_id)
+    if operation:
+        query = query.where(ServerError.operation.startswith(operation, autoescape=True))
+    if writes_only:
+        query = query.where(or_(*(ServerError.operation.startswith(f"{method} ") for method in WRITE_METHODS)))
     total = await session.scalar(select(func.count()).select_from(query.subquery()))
     rows = await session.scalars(query.order_by(ServerError.id.desc()).limit(limit).offset(offset))
     return list(rows.all()), total
@@ -224,6 +258,48 @@ def error_data(row) -> dict:
     return {
         "id": row.id, "at": row.at, "component": row.component, "operation": row.operation, "message": row.message,
         "exc_type": row.exc_type, "status_code": row.status_code, "response_body": row.response_body,
+    }
+
+
+def _failure_class(status_code: int | None) -> str:
+    if status_code is None:
+        return "network"
+    if status_code in (401, 403):
+        return "auth"
+    if status_code == 404:
+        return "not_found"
+    if status_code == 429:
+        return "rate_limited"
+    if status_code == 422:
+        return "validation"
+    if status_code >= 500:
+        return "upstream"
+    return "rejected" if status_code >= 400 else "other"
+
+
+def _firefly_reason(row) -> tuple[str, list[str]]:
+    """Firefly's own ``message`` and the NAMES of the fields it rejected, never their values; the stored message otherwise."""
+    try:
+        body = json.loads(row.response_body or "")
+    except ValueError:
+        body = None
+    if not isinstance(body, dict):
+        return sanitize(row.message, _MAX_REASON), []
+    message = body.get("message") if isinstance(body.get("message"), str) else row.message
+    errors = body.get("errors")
+    fields = [name for name in errors if isinstance(name, str) and _FIELD_NAME.fullmatch(name)][:_MAX_FIELDS] if isinstance(errors, dict) else []
+    return sanitize(message, _MAX_REASON), fields
+
+
+def write_failure_data(row) -> dict:
+    """Structured, redacted view of one failed Firefly write (``GET /system/errors/firefly-writes``); never the raw body."""
+    method, _, path = row.operation.partition(" ")
+    failure = _failure_class(row.status_code)
+    reason, fields = _firefly_reason(row)
+    return {
+        "id": row.id, "at": row.at, "correlation_id": row.correlation_id, "operation": row.operation, "method": method, "path": path,
+        "status_code": row.status_code, "failure": failure, "retryable": failure in ("network", "upstream", "rate_limited"),
+        "error_type": row.exc_type, "error": reason, "rejected_fields": fields,
     }
 
 

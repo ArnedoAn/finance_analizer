@@ -311,7 +311,8 @@ async def precompute(now: datetime | None = None) -> dict:
         return {"computed": [], "failed": due}
     computed, failed = [], []
     for month in due:  # one at a time: each month queries Firefly heavily
-        (computed if await run(month) else failed).append(month)
+        # Shielded: cancelling this job (leader loss, shutdown) must not cancel a recomputation other callers await.
+        (computed if await asyncio.shield(run(month)) else failed).append(month)
     logger.info("snapshot_precompute_done", computed=len(computed), failed=len(failed))
     return {"computed": computed, "failed": failed}
 

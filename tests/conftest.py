@@ -50,8 +50,10 @@ def fresh_health_cache():
     from app.api.routers import system
 
     system._external.clear()
+    system._pending.clear()
     yield
     system._external.clear()
+    system._pending.clear()
 
 
 @pytest.fixture(autouse=True)

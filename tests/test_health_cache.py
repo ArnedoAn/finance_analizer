@@ -78,3 +78,21 @@ async def test_health_missing_accounts_stay_live_while_the_external_result_is_ca
     await add_own_account("Fantasma")
     body = (await client.get(URL, headers=HEADERS)).json()
     assert body["services"]["missing_own_accounts"] == ["Fantasma"] and fakes[0].check_connection.await_count == 1
+
+
+async def test_simultaneous_health_misses_share_one_external_check(fakes, settings, monkeypatch):
+    firefly, llm = fakes
+    monkeypatch.setattr(system, "get_settings", lambda: settings)
+    release = asyncio.Event()
+
+    async def slow():
+        await release.wait()
+        return True
+
+    firefly.check_connection.side_effect = slow
+    callers = [asyncio.create_task(system._external_state()) for _ in range(3)]
+    await asyncio.sleep(0)  # every caller has started and found the check in flight
+    release.set()
+    results = await asyncio.gather(*callers)
+    assert results[0] == results[1] == results[2] and results[0][0] is True
+    assert firefly.check_connection.await_count == 1 and llm.check_connection.await_count == 1

@@ -36,6 +36,7 @@ async def ready(db: DB):
 
 
 _external: dict[str, tuple[float, tuple[bool, bool, frozenset[str]]]] = {}  # process-local cache of the external checks of /health
+_pending: dict[str, asyncio.Task] = {}  # the check running now: concurrent misses share it
 
 
 async def _firefly_state() -> tuple[bool, frozenset[str]]:
@@ -46,17 +47,28 @@ async def _firefly_state() -> tuple[bool, frozenset[str]]:
     return True, frozenset(row["name"].casefold() for row in await firefly.accounts() if row["type"] in {"asset", "liability", "liabilities"})
 
 
+async def _fetch_external() -> tuple[bool, bool, frozenset[str]]:
+    try:
+        (firefly_up, available), llm_up = await asyncio.gather(_firefly_state(), get_llm().check_connection())
+        state = (firefly_up, llm_up, available)
+        ttl = get_settings().health_cache_seconds
+        if ttl > 0:
+            _external["state"] = (monotonic() + ttl, state)
+        return state
+    finally:
+        _pending.pop("state", None)
+
+
 async def _external_state() -> tuple[bool, bool, frozenset[str]]:
-    """``(firefly up, llm up, firefly accounts)``: the checks run concurrently and are reused for ``health_cache_seconds``."""
+    """``(firefly up, llm up, firefly accounts)``: the checks run concurrently, once for simultaneous requests, and are
+    reused for ``health_cache_seconds``."""
     cached = _external.get("state")
     if cached is not None and monotonic() < cached[0]:
         return cached[1]
-    (firefly_up, available), llm_up = await asyncio.gather(_firefly_state(), get_llm().check_connection())
-    state = (firefly_up, llm_up, available)
-    ttl = get_settings().health_cache_seconds
-    if ttl > 0:
-        _external["state"] = (monotonic() + ttl, state)
-    return state
+    task = _pending.get("state")
+    if task is None:
+        task = _pending["state"] = asyncio.get_running_loop().create_task(_fetch_external())
+    return await asyncio.shield(task)  # a client that disconnects must not cancel the check the others wait for
 
 
 @router.get("/health", dependencies=[READ])

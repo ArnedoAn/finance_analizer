@@ -104,7 +104,7 @@ async def test_view_page_has_qr_headers_and_link(client):
     assert "<ol>" in page and page.count("<li>") == 3 and "<details>" in page
     for source in ("http://", "https://", "src="):  # nothing external: no CDN, no script file
         assert source not in re.sub(r"<code>.*?</code>", "", page)
-    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["cache-control"] == "no-store, no-transform"
     assert response.headers["referrer-policy"] == "no-referrer"
     assert response.headers["x-content-type-options"] == "nosniff"
     assert response.headers["x-robots-tag"] == "noindex"
@@ -147,7 +147,7 @@ async def test_dead_links_are_one_generic_404(client, db):
     assert len({response.text for response in responses}) == 1
     for response in responses:
         assert GENERIC in response.text and "<svg" not in response.text and "cofre://" not in response.text
-        assert response.headers["cache-control"] == "no-store" and response.headers["x-robots-tag"] == "noindex"
+        assert response.headers["cache-control"] == "no-store, no-transform" and response.headers["x-robots-tag"] == "noindex"
         assert response.headers["content-type"].startswith("text/html")
     assert (await client.get(live)).status_code == 200
 

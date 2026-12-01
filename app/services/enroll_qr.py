@@ -18,7 +18,7 @@ INTERACTIVE_SCOPES = ["read", "review"]
 MAX_TOKEN_LENGTH = 200  # a longer path segment cannot be one of ours; it is cut before hashing
 
 SECURITY_HEADERS = {
-    "Cache-Control": "no-store",
+    "Cache-Control": "no-store, no-transform",
     "Referrer-Policy": "no-referrer",
     "X-Content-Type-Options": "nosniff",
     "X-Robots-Tag": "noindex",

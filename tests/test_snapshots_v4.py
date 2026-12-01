@@ -263,22 +263,45 @@ async def test_precompute_survives_firefly_down_and_recovers_next_time(enabled, 
     assert (await snapshots.precompute())["computed"] == months
 
 
-async def test_precompute_joins_a_running_recomputation_and_does_nothing_when_disabled(enabled, db, settings, firefly):
-    calls = []
+@pytest.fixture
+def gated_firefly(firefly):
+    """Firefly splits that block until ``gate.release`` is set; ``gate.started`` is set by the first read."""
+    gate = SimpleNamespace(calls=[], started=asyncio.Event(), release=asyncio.Event())
 
     async def slow(start, end):
-        calls.append(start)
-        await asyncio.sleep(0.05)
+        gate.calls.append(start)
+        gate.started.set()
+        await gate.release.wait()
         return SPLITS
 
     firefly.period_splits.side_effect = slow
+    return gate
+
+
+async def test_precompute_joins_a_running_recomputation_and_does_nothing_when_disabled(enabled, db, settings, gated_firefly):
     months = last_months(settings)
+    job = asyncio.create_task(snapshots.precompute())  # reads the stored rows first, then joins the running month
     running = snapshots.run(months[0])
-    result = await snapshots.precompute()
+    await gated_firefly.started.wait()  # the running month holds the opener only after the job read the rows
+    gated_firefly.release.set()
+    result = await job
     # The joined month counts as computed: it ran once (4 Firefly reads in total) and is stored.
-    assert await running is True and len(calls) == 4 and sorted(result["computed"]) == sorted(months)
+    assert await running is True and len(gated_firefly.calls) == 4 and sorted(result["computed"]) == sorted(months)
     await snapshots.disable()
     assert await snapshots.precompute() == {"computed": [], "failed": []}
+
+
+async def test_cancelling_precompute_does_not_cancel_a_recomputation_others_await(enabled, db, settings, gated_firefly):
+    month = last_months(settings)[0]
+    job = asyncio.create_task(snapshots.precompute())
+    refresh = snapshots.run(month)  # e.g. POST /dashboard/snapshot/refresh waiting for the same month
+    await gated_firefly.started.wait()
+    job.cancel()
+    await asyncio.gather(job, return_exceptions=True)
+    assert job.cancelled() and not refresh.done()
+    gated_firefly.release.set()
+    assert await refresh is True
+    assert await snapshots.get(db, month) is not None
 
 
 async def test_cycle_schedules_the_snapshot(enabled, service, db, settings, firefly):

@@ -3,6 +3,7 @@
 Every action goes proposal -> owner approval (``/apply``) -> the owner's own service, and a failure stays on its
 proposal (``failed`` with ``error``) without stopping the rest of the batch.
 """
+import calendar
 from datetime import timedelta
 from decimal import Decimal
 from zoneinfo import ZoneInfo
@@ -79,7 +80,8 @@ class World:
 
     def limit(self, name, month):
         ident = next(ident for ident, label in self.ledger.budgets.items() if label == name)
-        return self.limits[(ident, f"{month}-01", f"{month}-30")]["amount"]
+        year, number = map(int, month.split("-"))
+        return self.limits[(ident, f"{month}-01", f"{month}-{calendar.monthrange(year, number)[1]:02d}")]["amount"]
 
     def movement(self, description="DiDi viaje", hours=2, destination="7", **extra):
         return self.ledger.seed(description=description, destination=destination, category_name="Alimentación", date=when(hours), **extra)

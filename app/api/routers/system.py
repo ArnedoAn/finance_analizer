@@ -1,6 +1,8 @@
 """Health, mail, senders, sync, processing, scheduler and reconciliation (contract sections 6, 7, 11)."""
+import asyncio
 from datetime import date as calendar_date
 from datetime import timedelta
+from time import monotonic
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, HTTPException, Query
@@ -33,6 +35,30 @@ async def ready(db: DB):
     return {"status": "ready"}
 
 
+_external: dict[str, tuple[float, tuple[bool, bool, frozenset[str]]]] = {}  # process-local cache of the external checks of /health
+
+
+async def _firefly_state() -> tuple[bool, frozenset[str]]:
+    """Firefly reachable and, when it is, the casefolded names of its asset and liability accounts."""
+    firefly = get_firefly()
+    if not await firefly.check_connection():
+        return False, frozenset()
+    return True, frozenset(row["name"].casefold() for row in await firefly.accounts() if row["type"] in {"asset", "liability", "liabilities"})
+
+
+async def _external_state() -> tuple[bool, bool, frozenset[str]]:
+    """``(firefly up, llm up, firefly accounts)``: the checks run concurrently and are reused for ``health_cache_seconds``."""
+    cached = _external.get("state")
+    if cached is not None and monotonic() < cached[0]:
+        return cached[1]
+    (firefly_up, available), llm_up = await asyncio.gather(_firefly_state(), get_llm().check_connection())
+    state = (firefly_up, llm_up, available)
+    ttl = get_settings().health_cache_seconds
+    if ttl > 0:
+        _external["state"] = (monotonic() + ttl, state)
+    return state
+
+
 @router.get("/health", dependencies=[READ])
 async def health(db: DB):
     await InboxRepository(db).list(limit=1)
@@ -49,16 +75,15 @@ async def health(db: DB):
             "last_poll_at": last_poll,
             "consecutive_failures": failures,
         }
-    services = {"database": True, "firefly": await get_firefly().check_connection(), "llm": await get_llm().check_connection(), "mail": mail}
+    firefly_up, llm_up, available = await _external_state()
+    services = {"database": True, "firefly": firefly_up, "llm": llm_up, "mail": mail}
     configured = await own_accounts.load(db)
-    missing = []
-    if services["firefly"]:
-        available = {row["name"].casefold() for row in await get_firefly().accounts() if row["type"] in {"asset", "liability", "liabilities"}}
+    if firefly_up:
         missing = [account.firefly_account for account in configured if account.firefly_account.casefold() not in available]
     else:
         missing = [account.firefly_account for account in configured]
     services["missing_own_accounts"] = missing
-    return {"status": "ok" if services["firefly"] and services["llm"] and all(state["ok"] for state in mail.values()) and not missing else "degraded", "version": "4.0.0", "services": services}
+    return {"status": "ok" if firefly_up and llm_up and all(state["ok"] for state in mail.values()) and not missing else "degraded", "version": "4.0.0", "services": services}
 
 
 @router.post("/processing/run", dependencies=[ADMIN])

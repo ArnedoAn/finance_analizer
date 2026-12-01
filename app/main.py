@@ -62,6 +62,7 @@ async def lifespan(app: FastAPI):
             "weekly_coach": (routes.run_weekly_coach, "0 8 * * 0"),
             "agent_tick": (routes.run_agent_tick, "*/5 * * * *"),  # only cleans orphaned agent tasks
             "fx_trm": (routes.run_fx_trm, "0 8 * * *"),  # official TRM (datos.gov.co), daily 08:00 Bogota
+            "snapshot_precompute": (snapshots.precompute, settings.snapshot_precompute_cron),  # current + previous 3 months when missing or stale
         },
     )
     system._scheduler = scheduler

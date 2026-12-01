@@ -96,6 +96,10 @@ class Settings(BaseSettings):
     cycle_cron: str = "0 * * * *"
     sender_learning_cron: str = "0 3 1,15 * *"
     scheduler_enabled: bool = True
+    # Nightly precompute of the dashboard snapshots (current month + previous 3), in the settings timezone.
+    snapshot_precompute_cron: str = "30 4 * * *"
+    # Seconds that GET /health reuses the Firefly/LLM checks (process-local); 0 checks on every request.
+    health_cache_seconds: int = Field(default=30, ge=0)
     # Public base URL (no /api/v1) that the phone reaches, e.g. https://financeapi.example. POST /devices/enroll-qr puts it in the
     # QR link and the view URL; empty = the URL of the request (wrong behind a proxy that rewrites the host).
     public_api_base_url: str = ""

@@ -45,6 +45,16 @@ def settings(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def fresh_health_cache():
+    """The external checks of /health are cached per process: no test may see another's."""
+    from app.api.routers import system
+
+    system._external.clear()
+    yield
+    system._external.clear()
+
+
+@pytest.fixture(autouse=True)
 def no_trm_network(monkeypatch):
     """The suite never reaches datos.gov.co: the TRM client gets a transport that refuses (tests/test_fx_incomes_v4.py serves its own)."""
     import httpx

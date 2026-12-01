@@ -231,6 +231,56 @@ async def test_after_cycle_refreshes_current_month_and_previous_once_a_day(enabl
     assert firefly.period_splits.await_count == 5
 
 
+def last_months(settings, count=4):
+    months = [this_month(settings)]
+    while len(months) < count:
+        months.append(snapshots.previous_month(months[-1]))
+    return months
+
+
+async def test_precompute_stores_missing_months_then_only_the_due_ones(enabled, db, settings, firefly):
+    months = last_months(settings)
+    assert await snapshots.precompute() == {"computed": months, "failed": []}
+    assert {row.month for row in (await db.scalars(select(DashboardSnapshot))).all()} == set(months)
+    assert firefly.period_splits.await_count == 4
+    assert await snapshots.precompute() == {"computed": [], "failed": []}
+    assert firefly.period_splits.await_count == 4
+    # The current month goes stale after 2 h, a previous one after a day; 5 hours are not a reason for an old month.
+    for month, hours in ((months[0], 3), (months[2], 25), (months[3], 5)):
+        (await snapshots.get(db, month)).computed_at = now_utc() - timedelta(hours=hours)
+    await db.commit()
+    assert (await snapshots.precompute())["computed"] == [months[0], months[2]]
+    assert firefly.period_splits.await_count == 6
+
+
+async def test_precompute_survives_firefly_down_and_recovers_next_time(enabled, db, settings, firefly):
+    months = last_months(settings)
+    firefly.period_splits.side_effect = FireflyError("down")
+    assert await snapshots.precompute() == {"computed": [], "failed": months}
+    assert (await db.scalars(select(DashboardSnapshot))).all() == []
+    firefly.period_splits.side_effect = None
+    firefly.period_splits.return_value = SPLITS
+    assert (await snapshots.precompute())["computed"] == months
+
+
+async def test_precompute_joins_a_running_recomputation_and_does_nothing_when_disabled(enabled, db, settings, firefly):
+    calls = []
+
+    async def slow(start, end):
+        calls.append(start)
+        await asyncio.sleep(0.05)
+        return SPLITS
+
+    firefly.period_splits.side_effect = slow
+    months = last_months(settings)
+    running = snapshots.run(months[0])
+    result = await snapshots.precompute()
+    # The joined month counts as computed: it ran once (4 Firefly reads in total) and is stored.
+    assert await running is True and len(calls) == 4 and sorted(result["computed"]) == sorted(months)
+    await snapshots.disable()
+    assert await snapshots.precompute() == {"computed": [], "failed": []}
+
+
 async def test_cycle_schedules_the_snapshot(enabled, service, db, settings, firefly):
     await service.cycle()
     await settle()

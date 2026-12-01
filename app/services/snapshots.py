@@ -31,6 +31,7 @@ VERSION = 1
 STALE_AFTER = timedelta(hours=2)
 PREVIOUS_MONTH_INTERVAL = timedelta(hours=24)
 DEBOUNCE_SECONDS = 60
+PRECOMPUTE_MONTHS = 4
 TOP_MERCHANTS = 8
 CASHFLOW_MONTHS = 12
 CONCURRENCY = 4
@@ -272,6 +273,11 @@ def schedule(month: str) -> None:
         run(month)
 
 
+def _previous_due(row: DashboardSnapshot | None, now: datetime) -> bool:
+    """A previous month is recomputed when missing, of another version or older than ``PREVIOUS_MONTH_INTERVAL``."""
+    return row is None or row.version != VERSION or now - row.computed_at > PREVIOUS_MONTH_INTERVAL
+
+
 async def after_cycle(session, settings, now: datetime | None = None) -> None:
     """End of every cycle: refresh the current month; the previous one when its snapshot is a day old or missing."""
     if _opener is None:
@@ -280,9 +286,34 @@ async def after_cycle(session, settings, now: datetime | None = None) -> None:
     month = current_month(settings, now)
     run(month)
     before = previous_month(month)
-    row = await get(session, before)
-    if row is None or row.version != VERSION or now - row.computed_at > PREVIOUS_MONTH_INTERVAL:
+    if _previous_due(await get(session, before), now):
         run(before)
+
+
+async def precompute(now: datetime | None = None) -> dict:
+    """Scheduled job: store the current month and the previous ``PRECOMPUTE_MONTHS - 1`` when missing or stale.
+    The current month follows ``is_stale``; the previous ones the daily ``PREVIOUS_MONTH_INTERVAL`` rule. It goes
+    through ``run``, so it joins a recomputation already running. Failures are logged and reported, never raised."""
+    if _opener is None:
+        return {"computed": [], "failed": []}
+    now = now or now_utc()
+    due = []
+    try:
+        async with _opener() as (session, _firefly, settings):
+            month = current_month(settings, now)
+            for index in range(PRECOMPUTE_MONTHS):
+                row = await get(session, month)
+                if (is_stale(row, now) if index == 0 and row is not None else _previous_due(row, now)):
+                    due.append(month)
+                month = previous_month(month)
+    except Exception as exc:
+        logger.error("snapshot_precompute_failed", error_type=type(exc).__name__)
+        return {"computed": [], "failed": due}
+    computed, failed = [], []
+    for month in due:  # one at a time: each month queries Firefly heavily
+        (computed if await run(month) else failed).append(month)
+    logger.info("snapshot_precompute_done", computed=len(computed), failed=len(failed))
+    return {"computed": computed, "failed": failed}
 
 
 async def _after_delay(month: str) -> None:

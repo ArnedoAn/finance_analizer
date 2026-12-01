@@ -145,10 +145,12 @@ async def test_llm_receives_redacted_text_but_verification_uses_the_original(ser
     seen = []
     monkeypatch.setattr(pipeline, "verify_llm", lambda text, extraction: seen.append(text) or [])
     raw = "Pagaste $12.000 en SUPERMERCADO CENTRAL con la cuenta 0550012345678"
-    await service.process(await item(service, source="sms", raw_text=raw, subject_or_title="Compra cuenta 0550012345678"))
+    subject = "Compra cuenta 0550012345678"
+    await service.process(await item(service, source="sms", raw_text=raw, subject_or_title=subject))
     sent = clients[1].analyze.call_args.args[0]
     assert "0550012345678" not in sent and "[CUENTA-5678]" in sent and "$12.000" in sent
-    assert seen == [raw]
+    # Verification reads the unredacted subject and body: the model saw both.
+    assert seen == [f"{subject}\n{raw}"]
 
 
 # --- M3: retention and stored reasons ---------------------------------------------------------------

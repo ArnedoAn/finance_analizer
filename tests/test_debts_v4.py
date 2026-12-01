@@ -573,13 +573,16 @@ async def test_scopes_read_gets_review_writes_ingest_nothing(client, firefly):
 # --- month close ------------------------------------------------------------------------------------------------------
 
 async def test_month_close_section_has_balance_installments_paid_and_estimated_interest(client, firefly, service, extraction, monkeypatch, db, settings):
+    import calendar
     from zoneinfo import ZoneInfo
 
     await make_loan(client)
     outgoing(extraction, monkeypatch, "BANCO UNO")
     assert (await service.process(await pending(service))).status == "created"
     day = datetime.now(ZoneInfo(settings.timezone)).date()
-    summary = await debts.month_summary(db, firefly, settings, day.replace(day=1), day.replace(day=28))
+    # The whole current month: a payment made today counts even on the 29th–31st.
+    last = day.replace(day=calendar.monthrange(day.year, day.month)[1])
+    summary = await debts.month_summary(db, firefly, settings, day.replace(day=1), last)
     assert summary["total_balance"] == "9810557.00" and summary["installments_paid"] == 1 and summary["installments_paid_amount"] == "397290.00"
     assert summary["estimated_interest"] == f"{m.peso(Decimal('9810557') * m.monthly_rate(28)):.2f}"
     assert summary["debts"] == [{"debt_id": 1, "name": "Credito Libre", "balance": "9810557.00", "installments_paid": 1}]

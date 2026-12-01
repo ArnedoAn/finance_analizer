@@ -20,6 +20,7 @@ from app.api.routers import (
     budgets,
     cards,
     catalog,
+    conversations,
     counterparties,
     debts,
     devices,
@@ -59,7 +60,7 @@ for module in (
     system, ingest, devices, history, inbox, alerts, assistant, reports, catalog, widgets, ledger, own_accounts,
     ai, counterparties, statements, snapshots, digest, errors, ai_insights, maintenance, budgets,
     ai_jobs, ai_events, cards, agent_router, simulate, coach_router, receipts, bills_router, memories, alert_questions,
-    debts, finance_plan,
+    debts, finance_plan, conversations,
 ):
     router.include_router(module.router)
 

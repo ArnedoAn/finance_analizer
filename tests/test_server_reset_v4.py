@@ -188,11 +188,13 @@ def test_every_table_is_deleted_reset_or_deliberately_kept():
         "mail_account_state", "rules", "merchants", "notifications", "runtime_flags",
         # Owner configuration and cache, not movements: debts, incomes and the TRM cache survive a reset.
         "debts", "incomes", "fx_rates",
+        # The owner's assistant history is theirs, not movements: it survives a reset (and a reinstall).
+        "assistant_conversations", "assistant_messages",
     }
     # rules, merchants, notifications and runtime_flags are touched in part (learned rules, counters, alert keys, the digest queue).
     assert set(Base.metadata.tables) == handled | kept, set(Base.metadata.tables) ^ (handled | kept)
     assert {"rules", "merchants", "notifications", "runtime_flags"} <= handled
-    assert not {"known_senders", "own_accounts", "audit", "devices", "memories", "alert_mutes", "ai_usage", "enroll_codes", "enroll_qr_views", "cycle_runs"} & handled
+    assert not {"known_senders", "own_accounts", "audit", "devices", "memories", "alert_mutes", "ai_usage", "enroll_codes", "enroll_qr_views", "cycle_runs", "assistant_conversations", "assistant_messages"} & handled
 
 
 def test_cofre_movements_are_recognized_by_external_id_or_tag():

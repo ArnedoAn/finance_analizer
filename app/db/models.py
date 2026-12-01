@@ -660,3 +660,37 @@ class AiEvent(Base):
     created_at: Mapped[datetime] = mapped_column(AwareDateTime(), default=now_utc)
     updated_at: Mapped[datetime] = mapped_column(AwareDateTime(), default=now_utc, onupdate=now_utc)
     applied_at: Mapped[datetime | None] = mapped_column(AwareDateTime())
+
+
+# --- AssistantConversations ---
+class AssistantConversation(Base):
+    """A conversation of the app assistant, kept on the server so it survives a reinstall (``app.services.conversations``).
+
+    ``title`` is sealed like ``raw_text`` (it is the owner's first question). ``updated_at`` moves only when messages are
+    added, so renaming or archiving never reorders the list. ``client_ref`` makes the creation idempotent."""
+    __tablename__ = "assistant_conversations"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    title: Mapped[str] = mapped_column(EncryptedText)
+    client_ref: Mapped[str | None] = mapped_column(String(64), unique=True)
+    archived: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+    created_at: Mapped[datetime] = mapped_column(AwareDateTime(), default=now_utc)
+    updated_at: Mapped[datetime] = mapped_column(AwareDateTime(), default=now_utc, index=True)
+
+
+class AssistantMessage(Base):
+    """One visible turn message (the owner's question or the final answer; never tool traffic), in ``seq`` order.
+
+    ``content`` is sealed like ``raw_text``. ``meta`` is the bounded turn metadata ``{batch_id, proposal_count, failed}``."""
+    __tablename__ = "assistant_messages"
+    __table_args__ = (
+        UniqueConstraint("conversation_id", "seq", name="uq_assistant_messages_seq"),
+        UniqueConstraint("conversation_id", "client_ref", name="uq_assistant_messages_ref"),
+    )
+    id: Mapped[int] = mapped_column(primary_key=True)
+    conversation_id: Mapped[int] = mapped_column(ForeignKey("assistant_conversations.id", ondelete="CASCADE"), index=True)
+    seq: Mapped[int] = mapped_column(Integer)
+    role: Mapped[str] = mapped_column(String(10))
+    content: Mapped[str] = mapped_column(EncryptedText)
+    client_ref: Mapped[str] = mapped_column(String(64))
+    meta: Mapped[dict | None] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(AwareDateTime(), default=now_utc)

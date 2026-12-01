@@ -12,7 +12,7 @@ uvicorn worker; a restart only loses the progress handle):
 2. The database, in ONE transaction (all or nothing): the inbox and everything that hangs from it, the learned rules and
    mappings unless ``keep_rules``, the anti-noise keys of the deleted alerts and the digest queue; the merchant counters go to
    zero and, with ``reset_mail_cursor``, the IMAP cursors. Kept: own accounts and sources, known senders, manual rules,
-   budgets (Firefly) and their limits, assistant memories and mutes, settings (``runtime_flags`` policies), devices, the audit
+   budgets (Firefly) and their limits, assistant memories and mutes, assistant conversations (owner history), settings (``runtime_flags`` policies), devices, the audit
    log (which gains one ``maintenance.reset`` entry), AI usage counters and scheduler history.
 
 Afterwards the caches (dashboard snapshots, own accounts, descriptions, search) are invalidated. Nothing here commits for the

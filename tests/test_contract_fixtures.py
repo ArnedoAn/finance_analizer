@@ -37,6 +37,7 @@ from app.services import assistant_runs
 from tests import (
     contract_agent_memory,
     contract_capture,
+    contract_conversations,
     contract_finance_plan,
     contract_quality,
     contract_snapshots_review,
@@ -680,7 +681,7 @@ async def test_every_analyzer_endpoint_matches_its_contract_fixture(client, serv
     )
     for section in (
         contract_snapshots_review, contract_statements_budgets, contract_capture, contract_agent_memory, contract_quality,
-        contract_finance_plan,
+        contract_finance_plan, contract_conversations,
     ):
         await section.record(env)
 

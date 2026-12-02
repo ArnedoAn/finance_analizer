@@ -509,7 +509,9 @@ async def test_audit_trail_and_endpoint(client, service):
 
     only = (await client.get("/api/v1/audit", headers=ADMIN, params={"action": "assistant.apply"})).json()
     assert only["total"] == 1 and only["items"][0]["target_id"] == str(batch_id)
-    assert only["items"][0]["detail"] == {"run_id": only["items"][0]["detail"]["run_id"], "status": "done", "applied": [pid], "failed": [], "discarded": []}
+    detail = only["items"][0]["detail"]
+    assert {key: value for key, value in detail.items() if key != "proposals"} == {"run_id": detail["run_id"], "status": "done", "applied": [pid], "failed": [], "discarded": [], "mode": "manual"}
+    assert [entry["id"] for entry in detail["proposals"]] == [pid]
     created = (await client.get("/api/v1/audit", headers=ADMIN, params={"action": "assistant.batch_created"})).json()["items"][0]
     assert created["detail"]["instruction_length"] == len("top secret instruction")
 

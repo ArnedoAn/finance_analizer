@@ -223,7 +223,12 @@ def _replace_spans(text: str, spans, placeholder: str) -> str:
     return "".join(parts)
 
 
-def _redact_codes(text: str) -> str:
+def redact_codes(text: str, *, strict: bool = False) -> str:
+    """Mask one-time codes and temporary keys (``[CODIGO]``); also the credential half of ``security.credentials``.
+
+    ``strict`` is the assistant's view of an original message: warning sentences are not exempt and any letter-digit
+    token of 6+ characters within ``TOKEN_WINDOW`` characters after a label is a key.
+    """
     folded = _fold(text)
     spans = []
     for label in credential_labels(folded, strict=strict):

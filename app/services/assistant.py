@@ -380,6 +380,47 @@ async def _apply_edit(processor, item, proposal, principal):
     await processor.review(item, "edit", {proposal.field: value}, principal=principal)
 
 
+async def _restore_pending(session, item_id: int, saved: dict, state: dict):
+    """An approval that did not end ``created`` leaves the pending item as it was: the corrected values and the review state come back."""
+    item = await session.get(InboxItem, item_id, populate_existing=True)
+    if item.status == "submitting":
+        return  # another worker holds it
+    for key, value in saved.items():
+        setattr(item, _ATTRIBUTES.get(key, key), _from_json(key, value))
+    for name, value in state.items():
+        setattr(item, name, value)
+    await session.commit()
+
+
+async def _apply_approve(processor, item, proposal, principal, *, mode: str) -> dict:
+    """Approve a pending item with the corrections through the same review path as ``POST /inbox/{id}/approve``.
+
+    The result keeps the values the corrections replaced so that the undo can put them back. An approval that does not end
+    ``created`` (Firefly refused it, the item went back to review) leaves the pending item unchanged and fails the proposal
+    with the reason. The category is learned as a merchant rule only when the owner approved the batch himself (``manual``):
+    in ``auto`` mode a category repeated across items could otherwise create a persistent rule.
+    """
+    session = processor.session
+    item_id = item.id
+    corrections = {key: await actions.canonical_category(processor, value) if key == "category" else value for key, value in proposal.new_value.items()}
+    # A corrected merchant also rewrites the description derived from it.
+    keys = (*corrections, *(("description",) if "merchant" in corrections and "description" not in corrections else ()))
+    previous = {key: current_value(item, key) for key in keys}
+    state = {name: getattr(item, name) for name in PENDING_STATE}
+    previous_category = item.category
+    raw = item.raw_text if item.source == "email" else None
+    result = await processor.review(item, "approve", corrections, principal=principal)
+    if result is None or result.status != "created":
+        reason = redact(getattr(result, "review_reason", None)) or "Firefly no registró el movimiento."
+        await _restore_pending(session, item_id, previous, state)
+        raise AssistantError(409, "conflict", " ".join(reason.split())[:300])
+    if raw and item.raw_text != raw:
+        session.add(InboxEvent(inbox_id=item_id, action=f"{RAW_EVENT}:{proposal.id}", detail=crypto.encrypt(raw, crypto.master_key())))
+    if mode != "auto" and corrections.get("category"):
+        await rules.learn_item(session, item_id, previous_category, principal)
+    return {"previous": previous}
+
+
 async def _apply_void(processor, item, principal):
     # An item that never reached the ledger is not voided but rejected.
     pending = item.status == "needs_review" and not item.firefly_transaction_id
@@ -430,7 +471,11 @@ async def _apply_one(processor, proposal_id: int, principal, *, resumed: bool, m
         item = await session.get(InboxItem, proposal.target_id, populate_existing=True)
         if item is None:
             raise AssistantError(404, "not_found", "Inbox item not found")
-        if not (resumed and _already_effective(item, proposal)):
+        if (resumed or proposal.field == "approve") and _already_effective(item, proposal):
+            # An approval someone else did (the owner, or an equal proposal that ran first) counts as applied but is not
+            # this proposal's work: its undo must never void it.
+            result = {"noop": True} if proposal.field == "approve" else None
+        else:
             _check_applicable(item, proposal.field)
             if current_value(item, proposal.field) != proposal.old_value:
                 raise AssistantError(409, "conflict", "The item changed after the proposal was created; the proposal is stale")
@@ -438,6 +483,8 @@ async def _apply_one(processor, proposal_id: int, principal, *, resumed: bool, m
                 await _apply_void(processor, item, principal)
             elif proposal.field == "split":
                 await _apply_split(processor, item, proposal, principal)
+            elif proposal.field == "approve":
+                result = await _apply_approve(processor, item, proposal, principal, mode=mode)
             else:
                 await _apply_edit(processor, item, proposal, principal)
     proposal = await session.get(Proposal, proposal_id, populate_existing=True)
@@ -598,6 +645,47 @@ async def _revert_one(processor, proposal, principal):
         await _revert_item_change(processor, proposal, principal)
     proposal.status, proposal.error, proposal.reverted_at = "reverted", None, now_utc()
     await session.commit()
+
+
+def _from_json(field: str, value):
+    """The model value of a ``current_value`` JSON form."""
+    if field == "amount" and value is not None:
+        return Decimal(value)
+    if field == "occurred_at":
+        return datetime.fromisoformat(value)
+    return value
+
+
+async def _restore_raw(session, item, proposal):
+    """Put back the full text of an e-mail that the approval compacted."""
+    event = await session.scalar(select(InboxEvent).where(InboxEvent.inbox_id == item.id, InboxEvent.action == f"{RAW_EVENT}:{proposal.id}").limit(1))
+    if event is None:
+        return
+    try:
+        item.raw_text = crypto.decrypt(event.detail, crypto.master_key(), crypto.old_keys())
+    except crypto.DecryptionError:
+        logger.warning("assistant_raw_undecryptable", proposal_id=proposal.id)
+        return
+    await session.delete(event)
+
+
+async def _revert_approve(processor, item, proposal, principal):
+    """Undo an approval: the movement leaves the ledger and the item returns to review with the values (and the e-mail text) it had before.
+
+    An approval this proposal did not do itself (``noop``: the owner approved first, or an equal proposal did) is left alone.
+    """
+    if (proposal.result or {}).get("noop"):
+        return
+    if item.status != "created":
+        raise AssistantError(409, "conflict", f"An item in status {item.status} cannot be restored")
+    await processor.review(item, "void", principal=principal)
+    for key, value in ((proposal.result or {}).get("previous") or {}).items():
+        setattr(item, _ATTRIBUTES.get(key, key), _from_json(key, value))
+    item.status, item.firefly_transaction_id, item.last_error = "needs_review", None, None
+    session = processor.session
+    await _restore_raw(session, item, proposal)
+    session.add(InboxEvent(inbox_id=item.id, action="reverted_approve"))
+    await audit.record(session, action="inbox.restore", target_type="inbox_item", target_id=item.id, detail={"changes": {"status": {"old": "voided", "new": "needs_review"}}}, principal=principal)
 
 
 async def _revert_item_change(processor, proposal, principal):

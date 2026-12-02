@@ -77,7 +77,7 @@ async def _rows(session, days: int) -> list[InboxItem]:
         select(InboxItem).where(
             InboxItem.status == "created", InboxItem.transaction_type == "withdrawal", InboxItem.amount.is_not(None),
             InboxItem.firefly_transaction_id.is_not(None), InboxItem.occurred_at >= now_utc() - timedelta(days=days),
-        ).order_by(InboxItem.occurred_at, InboxItem.id)
+        ).order_by(InboxItem.occurred_at, InboxItem.id).execution_options(populate_existing=True)
     )).all())
 
 

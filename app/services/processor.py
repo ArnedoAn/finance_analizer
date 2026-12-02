@@ -147,8 +147,17 @@ class Processor:
 
     async def sync(self, force=False):
         if force or self._accounts is None or self._categories is None:
-            self._accounts = await self.firefly.accounts()
-            self._categories = await self.firefly.categories()
+            if force and callable(getattr(self.firefly, "clear_cache", None)):
+                self.firefly.clear_cache()
+            accounts_res, categories_res = await asyncio.gather(
+                self.firefly.accounts(),
+                self.firefly.categories(),
+                return_exceptions=True,
+            )
+            for result in (accounts_res, categories_res):
+                if isinstance(result, BaseException):
+                    raise result
+            self._accounts, self._categories = accounts_res, categories_res
         own = await self._own()
         missing = [a.firefly_account for a in own if not any(x["name"].casefold() == a.firefly_account.casefold() and x["type"] in {"asset", "liability", "liabilities"} for x in self._accounts)]
         for name in missing:
@@ -167,10 +176,14 @@ class Processor:
     def invalidate_categories(self) -> None:
         """Forget the cached categories; the next ``categories()`` reads them from Firefly again."""
         self._categories = None
+        if callable(getattr(self.firefly, "clear_cache", None)):
+            self.firefly.clear_cache("categories")
 
     def invalidate_accounts(self) -> None:
         """Forget the cached accounts; the next ``accounts()`` reads them from Firefly again (a debt just created a liability)."""
         self._accounts = None
+        if callable(getattr(self.firefly, "clear_cache", None)):
+            self.firefly.clear_cache("accounts")
 
     async def _asset(self, name):
         for account in await self.accounts():

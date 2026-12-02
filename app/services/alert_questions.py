@@ -177,7 +177,7 @@ async def generate(session, settings) -> int:
     since = now_utc() - timedelta(days=WINDOW_DAYS)
     items = (await session.scalars(
         select(InboxItem).where(InboxItem.status.in_(("created", "duplicate")), InboxItem.created_at >= since, InboxItem.id.not_in(asked_items))
-        .order_by(InboxItem.id.desc()).limit(SCAN_ROWS)
+        .order_by(InboxItem.id.desc()).limit(SCAN_ROWS).execution_options(populate_existing=True)
     )).all()
     found = []
     for item in items:

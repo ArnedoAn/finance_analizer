@@ -251,7 +251,7 @@ async def check_key_expiring(session, settings) -> list[Alert]:
 async def check_backup(session, settings) -> Alert | None:
     from app.services import backup
 
-    status = backup.read_status(settings)
+    status = await backup.read_status_async(settings)
     state = status.get("status")
     if state not in {"failed", "stale"}:
         return None

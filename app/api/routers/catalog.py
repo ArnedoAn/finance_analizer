@@ -2,12 +2,12 @@
 from datetime import UTC, datetime
 from typing import Literal
 
-from fastapi import APIRouter, HTTPException, Query, Response
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func, select
 
 from app.api.dependencies import READ, ReviewPrincipal
-from app.api.routers.common import DB, Service, item_data
+from app.api.routers.common import DB, Service, etag_json, item_data
 from app.db.models_rules import Merchant, Rule
 from app.parsers.common import fold
 from app.services import ai_anomalies, anomalies, categories, rules, transfers
@@ -60,13 +60,13 @@ async def _audit(db, principal, action, target_type, target_id, detail):
 
 
 @router.get("/merchants", dependencies=[READ])
-async def list_merchants(db: DB, q: str | None = None, limit: int = Query(50, ge=1, le=500), offset: int = Query(0, ge=0)):
+async def list_merchants(request: Request, db: DB, q: str | None = None, limit: int = Query(50, ge=1, le=500), offset: int = Query(0, ge=0)):
     query = select(Merchant)
     if q:
         query = query.where(func.lower(Merchant.name).contains(q.strip().lower(), autoescape=True))
     total = await db.scalar(select(func.count()).select_from(query.subquery()))
     page = await db.scalars(query.order_by(Merchant.count.desc(), Merchant.name).limit(limit).offset(offset))
-    return {"items": [rules.merchant_data(merchant) for merchant in page], "total": total}
+    return etag_json(request, {"items": [rules.merchant_data(merchant) for merchant in page], "total": total})
 
 
 @router.put("/merchants/{merchant_id}")
@@ -86,9 +86,9 @@ async def update_merchant(merchant_id: int, body: MerchantUpdate, db: DB, servic
 
 
 @router.get("/rules", dependencies=[READ])
-async def list_rules(db: DB):
+async def list_rules(request: Request, db: DB):
     found = (await db.scalars(select(Rule).where(Rule.active.is_(True)).order_by(Rule.id))).all()
-    return {"items": [rules.rule_data(rule) for rule in found], "total": len(found)}
+    return etag_json(request, {"items": [rules.rule_data(rule) for rule in found], "total": len(found)})
 
 
 @router.post("/rules", status_code=201)

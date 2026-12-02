@@ -9,6 +9,7 @@ Reading a receipt is an owner-requested task: it is recorded in ``ai_budget`` (`
 Statuses: ``processing``, ``ready``, ``needs_review`` (``reason``: ``items_total_mismatch`` or ``date_missing``) and
 ``failed`` (``reason``: ``vision_unavailable``, ``not_a_receipt``, ``interrupted``, ``internal_error``).
 """
+import asyncio
 import hashlib
 import json
 from datetime import UTC, date, datetime, time, timedelta
@@ -118,6 +119,10 @@ async def _find(session, digest: str) -> Receipt | None:
     return await session.scalar(select(Receipt).where(Receipt.image_sha256 == digest).execution_options(populate_existing=True))
 
 
+def _sha256_hex(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
 async def register(session, data: bytes, item_id: int | None, principal) -> tuple[Receipt, bool, bytes, str]:
     """Validate the upload and return ``(receipt, process, clean_image, mime)``.
 
@@ -129,12 +134,12 @@ async def register(session, data: bytes, item_id: int | None, principal) -> tupl
     if len(data) > image_clean.MAX_IMAGE_BYTES:
         raise ReceiptError(413, "payload_too_large", "La imagen supera los 6 MB.")
     try:
-        clean, mime = image_clean.sanitize(data)
+        clean, mime = await asyncio.to_thread(image_clean.sanitize, data)
     except image_clean.ImageRejectedError as exc:
         raise ReceiptError(422, exc.code, exc.detail) from exc
     if item_id is not None:
         await _linkable(session, item_id)
-    digest = hashlib.sha256(clean).hexdigest()
+    digest = await asyncio.to_thread(_sha256_hex, clean)
     existing = await _find(session, digest)
     if existing is not None:
         return await _reuse(session, existing, item_id, clean, mime)

@@ -1,10 +1,10 @@
 """Instant dashboard: ``GET /dashboard/snapshot`` and ``POST /dashboard/snapshot/refresh`` (see ``app.services.snapshots``)."""
 from typing import Annotated
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
 
 from app.api.dependencies import READ, REVIEW, get_firefly
-from app.api.routers.common import DB
+from app.api.routers.common import DB, etag_json
 from app.core.config import get_settings
 from app.services import snapshots
 
@@ -32,7 +32,7 @@ def _unavailable() -> HTTPException:
 
 
 @router.get("/dashboard/snapshot", dependencies=[READ])
-async def get_snapshot(db: DB, month: MonthParam):
+async def get_snapshot(request: Request, db: DB, month: MonthParam):
     """The stored month. Missing: computed in line. Older than two hours: served with ``stale=true`` and recomputed behind."""
     month = _month(month)
     row = await snapshots.get(db, month)
@@ -44,7 +44,7 @@ async def get_snapshot(db: DB, month: MonthParam):
             raise _unavailable()
     elif snapshots.is_stale(row):
         snapshots.schedule(month)
-    return snapshots.public(row)
+    return etag_json(request, snapshots.public(row))
 
 
 @router.post("/dashboard/snapshot/refresh", dependencies=[REVIEW])

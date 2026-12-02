@@ -21,6 +21,7 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import defer
 
 from app.core.config import get_settings
 from app.core.exceptions import FinanceAnalyzerError
@@ -61,6 +62,11 @@ def _money(value: Decimal | None) -> str | None:
 
 # --- Upload ---------------------------------------------------------------------------------------------------------
 
+def _scan_and_hash(data: bytes) -> str:
+    pdf_text.scan_raw(data)
+    return hashlib.sha256(data).hexdigest()
+
+
 async def register(session, own_account, data: bytes, principal) -> tuple[Statement, bool]:
     """Validate the upload and return ``(statement, process)``: ``process`` is False when the very same PDF is already known.
 
@@ -73,10 +79,9 @@ async def register(session, own_account, data: bytes, principal) -> tuple[Statem
         raise StatementError(413, "payload_too_large", "El PDF supera los 10 MB.")
     try:
         pdf_text.check_header(data)
-        pdf_text.scan_raw(data)
+        digest = await asyncio.to_thread(_scan_and_hash, data)
     except pdf_text.PdfRejectedError as exc:
         raise StatementError(422, exc.code, exc.detail) from exc
-    digest = hashlib.sha256(data).hexdigest()
     existing = await _find(session, own_account.id, digest)
     if existing is not None:
         return await _reuse(session, existing)
@@ -409,21 +414,41 @@ async def _rows(session, statement_id: int) -> list[StatementRow]:
 
 
 async def detail(session, statement: Statement) -> dict:
-    rows = await _rows(session, statement.id)
-    by_status = {state: [row for row in rows if row.match_status == state] for state in MATCH_STATES}
+    counts = dict((await session.execute(
+        select(StatementRow.match_status, func.count())
+        .where(StatementRow.statement_id == statement.id, StatementRow.match_status.in_(("matched", "imported")))
+        .group_by(StatementRow.match_status)
+    )).all())
+    rows = (await session.scalars(
+        select(StatementRow)
+        .where(StatementRow.statement_id == statement.id, StatementRow.match_status.in_(("missing", "mismatched")))
+        .order_by(StatementRow.row_no)
+        .execution_options(populate_existing=True)
+    )).all()
+    missing = [row for row in rows if row.match_status == "missing"]
+    mismatched = [row for row in rows if row.match_status == "mismatched"]
     extra = json.loads(statement.extra_json) if statement.extra_json else []
     return {
         **_head(statement),
         "result": {
-            "matched": len(by_status["matched"]), "missing": [_row_out(row) for row in by_status["missing"]], "extra": extra,
-            "mismatched": [_mismatch_out(row) for row in by_status["mismatched"]], "imported": len(by_status["imported"]),
+            "matched": int(counts.get("matched", 0)),
+            "missing": [_row_out(row) for row in missing],
+            "extra": extra,
+            "mismatched": [_mismatch_out(row) for row in mismatched],
+            "imported": int(counts.get("imported", 0)),
         },
     }
 
 
 async def listing(session, *, limit: int, offset: int) -> tuple[list[dict], int]:
     total = await session.scalar(select(func.count()).select_from(Statement))
-    rows = await session.scalars(select(Statement).order_by(Statement.id.desc()).limit(limit).offset(offset))
+    rows = await session.scalars(
+        select(Statement)
+        .options(defer(Statement.extra_json))
+        .order_by(Statement.id.desc())
+        .limit(limit)
+        .offset(offset)
+    )
     return [{**_head(statement), "result": statement.summary} for statement in rows.all()], total
 
 

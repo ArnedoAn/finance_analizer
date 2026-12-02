@@ -1,10 +1,14 @@
 """Helpers shared by every domain router: DB/service dependencies and the inbox field allowlist."""
+import hashlib
+import json
 import re
 import unicodedata
 from datetime import UTC, timedelta, timezone
 from typing import Annotated
 
-from fastapi import Depends, HTTPException
+from fastapi import Depends, HTTPException, Request, Response
+from fastapi.encoders import jsonable_encoder
+from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.dependencies import get_db, get_processor
@@ -15,6 +19,41 @@ from app.services.processor import Processor
 
 DB = Annotated[AsyncSession, Depends(get_db)]
 Service = Annotated[Processor, Depends(get_processor)]
+_CACHE_CONTROL = "private, no-cache"
+
+
+def _normalize_etag(tag: str) -> str:
+    cleaned = tag.strip()
+    if cleaned.startswith(("W/", "w/")):
+        cleaned = cleaned[2:].strip()
+    if len(cleaned) >= 2 and cleaned.startswith('"') and cleaned.endswith('"'):
+        cleaned = cleaned[1:-1]
+    return cleaned
+
+
+def _etag_matches(header_value: str | None, etag: str) -> bool:
+    if not header_value:
+        return False
+    target = _normalize_etag(etag)
+    if not target:
+        return False
+    for raw in header_value.split(","):
+        candidate = raw.strip()
+        if candidate and (candidate == "*" or _normalize_etag(candidate) == target):
+            return True
+    return False
+
+
+def etag_json(request: Request, payload: object) -> Response:
+    """Return JSON with a weak SHA-256 ETag and private Cache-Control, or 304 on match."""
+    encoded = jsonable_encoder(payload)
+    canonical = json.dumps(encoded, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+    etag = f'W/"{digest}"'
+    headers = {"ETag": etag, "Cache-Control": _CACHE_CONTROL}
+    if _etag_matches(request.headers.get("if-none-match"), etag):
+        return Response(status_code=304, headers=headers)
+    return JSONResponse(content=encoded, headers=headers)
 
 PUBLIC_ITEM_FIELDS = (
     "id", "source", "source_ref", "account_name", "message_id", "app", "sender",

@@ -2,10 +2,10 @@
 from datetime import date as calendar_date
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from app.api.dependencies import READ
-from app.api.routers.common import DB
+from app.api.routers.common import DB, etag_json
 from app.core.config import Settings, get_settings
 from app.services import backup, reports
 
@@ -14,31 +14,32 @@ AppSettings = Annotated[Settings, Depends(get_settings)]
 
 
 @router.get("/reports/forecast", dependencies=[READ])
-async def forecast(db: DB, settings: AppSettings, date: calendar_date | None = None, tag: str | None = None):
-    return await reports.forecast(db, settings, date, tag)
+async def forecast(request: Request, db: DB, settings: AppSettings, date: calendar_date | None = None, tag: str | None = None):
+    return etag_json(request, await reports.forecast(db, settings, date, tag))
 
 
 @router.get("/reports/subscriptions", dependencies=[READ])
-async def subscriptions(db: DB, settings: AppSettings, date: calendar_date | None = None, tag: str | None = None):
-    return await reports.subscriptions(db, settings, date, tag)
+async def subscriptions(request: Request, db: DB, settings: AppSettings, date: calendar_date | None = None, tag: str | None = None):
+    return etag_json(request, await reports.subscriptions(db, settings, date, tag))
 
 
 @router.get("/reports/compare", dependencies=[READ])
 async def compare(
-    db: DB, settings: AppSettings, a_from: Annotated[calendar_date, Query()], a_to: Annotated[calendar_date, Query()],
+    request: Request, db: DB, settings: AppSettings, a_from: Annotated[calendar_date, Query()], a_to: Annotated[calendar_date, Query()],
     b_from: Annotated[calendar_date, Query()], b_to: Annotated[calendar_date, Query()], tag: str | None = None,
 ):
     try:
-        return await reports.compare(db, settings, a_from, a_to, b_from, b_to, tag)
+        payload = await reports.compare(db, settings, a_from, a_to, b_from, b_to, tag)
     except ValueError as exc:
         raise HTTPException(422, detail=str(exc)) from exc
+    return etag_json(request, payload)
 
 
 @router.get("/system/capture", dependencies=[READ])
-async def capture(db: DB, settings: AppSettings):
-    return await reports.capture_status(db, settings)
+async def capture(request: Request, db: DB, settings: AppSettings):
+    return etag_json(request, await reports.capture_status(db, settings))
 
 
 @router.get("/backup/status", dependencies=[READ])
-async def backup_status(settings: AppSettings):
-    return backup.read_status(settings)
+async def backup_status(request: Request, settings: AppSettings):
+    return etag_json(request, await backup.read_status_async(settings))

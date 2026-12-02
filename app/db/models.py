@@ -42,6 +42,13 @@ class AwareDateTime(TypeDecorator):
 
 class InboxItem(Base):
     __tablename__ = "inbox_items"
+    __table_args__ = (
+        Index("ix_inbox_status_occurred_id", "status", "occurred_at", "id"),
+        Index("ix_inbox_created_at", "created_at"),
+        Index("ix_inbox_source_created", "source", "created_at"),
+        Index("ix_inbox_firefly_tx_id", "firefly_transaction_id"),
+        Index("ix_inbox_merchant", "merchant"),
+    )
     id: Mapped[int] = mapped_column(primary_key=True)
     source: Mapped[str] = mapped_column(String(20), index=True)
     source_ref: Mapped[str] = mapped_column(String(512), unique=True)

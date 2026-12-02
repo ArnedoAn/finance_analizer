@@ -66,7 +66,7 @@ async def eligible(session, features: dict, now=None) -> list[tuple[InboxItem, b
             InboxItem.transaction_type.in_(TYPES), InboxItem.occurred_at >= now - timedelta(days=WINDOW_DAYS),
             or_(AiItemSuggestion.id.is_(None), (AiItemSuggestion.status == "error") & (AiItemSuggestion.updated_at < now - ERROR_RETRY)),
         )
-        .order_by(InboxItem.id).limit(SCAN_ROWS)
+        .order_by(InboxItem.id).limit(SCAN_ROWS).execution_options(populate_existing=True)
     )
     found = []
     for item in (await session.scalars(query)).all():

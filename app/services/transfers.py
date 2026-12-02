@@ -8,11 +8,13 @@ counts the money as an expense plus an income. ``pending`` finds the probable pa
 from collections import defaultdict
 from datetime import timedelta
 
-from sqlalchemy import select
+from sqlalchemy import func, select
+from sqlalchemy.orm import defer
 
 from app.db.models import InboxEvent, InboxItem
 
 OPEN_STATUSES = ("created", "needs_review")
+CANDIDATE_DAYS = 180
 
 
 class PairConflictError(Exception):
@@ -20,10 +22,21 @@ class PairConflictError(Exception):
 
 
 async def _candidates(session):
-    rows = (await session.scalars(select(InboxItem).where(
-        InboxItem.status.in_(OPEN_STATUSES), InboxItem.transaction_type.in_(("withdrawal", "deposit")),
-        InboxItem.amount.is_not(None), InboxItem.asset_account.is_not(None),
-    ))).all()
+    base = (
+        InboxItem.status.in_(OPEN_STATUSES),
+        InboxItem.transaction_type.in_(("withdrawal", "deposit")),
+        InboxItem.amount.is_not(None),
+        InboxItem.asset_account.is_not(None),
+    )
+    latest = await session.scalar(select(func.max(InboxItem.occurred_at)).where(*base))
+    if latest is None:
+        return []
+    cutoff = latest - timedelta(days=CANDIDATE_DAYS)
+    rows = (await session.scalars(
+        select(InboxItem)
+        .options(defer(InboxItem.raw_text))
+        .where(*base, InboxItem.occurred_at >= cutoff)
+    )).all()
     return list(rows)
 
 

@@ -94,6 +94,14 @@ async def _optional(unavailable: list[str], name: str, work):
         return None
 
 
+async def _try_section(name: str, work) -> tuple[bool, object]:
+    try:
+        return True, await work
+    except Exception as exc:
+        logger.warning("snapshot_section_unavailable", section=name, error_type=type(exc).__name__)
+        return False, None
+
+
 async def _cashflow(firefly, month: str) -> list[dict]:
     months = [month]
     while len(months) < CASHFLOW_MONTHS:
@@ -128,7 +136,23 @@ async def compute(session, firefly, settings, month: str, now: datetime | None =
     first, last = _bounds(month)
     as_of = min(max(today, first - timedelta(days=1)), last)
     is_current = first <= today <= last
-    splits = await firefly.period_splits(first, last)
+    unavailable: list[str] = []
+    splits_res, cashflow_res, budgets_res = await asyncio.gather(
+        firefly.period_splits(first, last),
+        _try_section("cashflow", _cashflow(firefly, month)),
+        _try_section("budgets", _budgets(firefly, first, last)),
+        return_exceptions=True,
+    )
+    for result in (splits_res, cashflow_res, budgets_res):
+        if isinstance(result, BaseException):
+            raise result
+    splits = splits_res
+    cashflow_ok, cashflow = cashflow_res
+    if not cashflow_ok:
+        unavailable.append("cashflow")
+    budgets_ok, budgets = budgets_res
+    if not budgets_ok:
+        unavailable.append("budgets")
 
     totals = {"withdrawal": ZERO, "deposit": ZERO, "transfer": ZERO}
     days = {first + timedelta(days=i): [ZERO, ZERO] for i in range((last - first).days + 1)}
@@ -157,9 +181,6 @@ async def compute(session, firefly, settings, month: str, now: datetime | None =
     def ranked(table, label):
         return [{label: key, "spent": _money(value[0]), "count": value[1]} for key, value in sorted(table.items(), key=lambda pair: (-pair[1][0], pair[0]))]
 
-    unavailable: list[str] = []
-    cashflow = await _optional(unavailable, "cashflow", _cashflow(firefly, month))
-    budgets = await _optional(unavailable, "budgets", _budgets(firefly, first, last))
     forecast = await _optional(unavailable, "forecast", reports.forecast(session, settings, today)) if is_current else None
     spent, income = totals["withdrawal"], totals["deposit"]
     merchants_ranked = ranked(merchants, "merchant")

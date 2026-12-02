@@ -2,7 +2,7 @@
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import JSON, Boolean, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import JSON, Boolean, ForeignKey, Index, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.timezone import now_utc
@@ -39,6 +39,7 @@ class ProposalBatch(Base):
 
 class Proposal(Base):
     __tablename__ = "proposals"
+    __table_args__ = (Index("ix_proposals_batch_status", "batch_id", "status"),)
     id: Mapped[int] = mapped_column(primary_key=True)
     batch_id: Mapped[int] = mapped_column(ForeignKey("proposal_batches.id"), index=True)
     # Inbox item the proposal changes; null for the actions on something else (see ``target_ref``).
@@ -65,7 +66,10 @@ class AssistantRun(Base):
     """One background ``apply`` of a batch (``services/assistant_runs``); kept so a restart can tell what was left unfinished."""
 
     __tablename__ = "assistant_runs"
-    __table_args__ = (UniqueConstraint("batch_id", "idempotency_key", name="uq_assistant_runs_batch_key"),)
+    __table_args__ = (
+        UniqueConstraint("batch_id", "idempotency_key", name="uq_assistant_runs_batch_key"),
+        Index("ix_assistant_runs_batch_status", "batch_id", "status"),
+    )
     id: Mapped[int] = mapped_column(primary_key=True)
     batch_id: Mapped[int] = mapped_column(ForeignKey("proposal_batches.id"), index=True)
     # running | done | failed

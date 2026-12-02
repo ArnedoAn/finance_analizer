@@ -55,7 +55,7 @@ class InboxRepository:
 
     async def list(self, status=None, source=None, method=None, limit=50, offset=0, since=None, until=None, review_reason=None, q=None, tag=None, unparsed=False, source_ref: str | None = None):
         query = self._filtered(select(InboxItem), status, source, method, since, until, review_reason, q, tag, unparsed, source_ref=source_ref)
-        return list((await self.session.scalars(query.order_by(InboxItem.id.desc()).offset(offset).limit(limit))).all())
+        return list((await self.session.scalars(query.order_by(InboxItem.id.desc()).offset(offset).limit(limit).execution_options(populate_existing=True))).all())
 
     async def count(self, status=None, source=None, method=None, since=None, until=None, review_reason=None, q=None, tag=None, unparsed=False, source_ref: str | None = None):
         query = self._filtered(select(func.count()).select_from(InboxItem), status, source, method, since, until, review_reason, q, tag, unparsed, source_ref=source_ref)

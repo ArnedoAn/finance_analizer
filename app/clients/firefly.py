@@ -1,5 +1,7 @@
 """Single-owner Firefly JSON:API client; retries belong to the durable inbox."""
 
+import asyncio
+import time
 from datetime import date
 from decimal import Decimal, InvalidOperation
 
@@ -11,11 +13,16 @@ from app.core.exceptions import FireflyError, PermanentError
 
 # Widest period Firefly accepts: it rejects an end date on or after 2038-01-17 (422).
 ALL_TIME = (date(2000, 1, 1), date(2037, 12, 31))
+_CACHE_MAX_TTL_SECONDS = 300
+_BUDGET_LIMIT_CONCURRENCY = 6
 
 
 class FireflyClient:
     def __init__(self, settings=None) -> None:
         self.settings = settings or get_settings()
+        self._cache: dict[tuple[str, ...], tuple[float, list]] = {}
+        self._cache_gen: dict[str, int] = {}
+        self._cache_epoch = 0
         base = self.settings.firefly_base_url.rstrip("/")
         if not base.endswith("/api/v1"):
             base += "/api/v1"
@@ -26,6 +33,43 @@ class FireflyClient:
                 "Accept": "application/vnd.api+json",
             },
         )
+
+    def _cache_ttl(self) -> int:
+        raw = getattr(self.settings, "firefly_cache_ttl_minutes", 0)
+        if isinstance(raw, bool) or not isinstance(raw, int | float):
+            return 0
+        return min(max(int(raw), 0) * 60, _CACHE_MAX_TTL_SECONDS)
+
+    def clear_cache(self, *keys: str) -> None:
+        """Clear all cached read entries, or only entries under the given key prefixes."""
+        if not keys:
+            self._cache.clear()
+            self._cache_epoch += 1
+            self._cache_gen.clear()
+            return
+        targets = set(keys)
+        for prefix in targets:
+            self._cache_gen[prefix] = self._cache_gen.get(prefix, 0) + 1
+        for cache_key in [key for key in self._cache if key[0] in targets]:
+            self._cache.pop(cache_key, None)
+
+    @staticmethod
+    def _copy_rows(rows: list, *, dicts: bool) -> list:
+        return [dict(row) for row in rows] if dicts else list(rows)
+
+    async def _cached(self, cache_key: tuple[str, ...], loader, *, dicts: bool) -> list:
+        ttl = self._cache_ttl()
+        prefix = cache_key[0]
+        if ttl > 0:
+            entry = self._cache.get(cache_key)
+            if entry is not None and time.monotonic() < entry[0]:
+                return self._copy_rows(entry[1], dicts=dicts)
+        epoch = self._cache_epoch
+        gen = self._cache_gen.get(prefix, 0)
+        rows = await loader()
+        if ttl > 0 and self._cache_epoch == epoch and self._cache_gen.get(prefix, 0) == gen:
+            self._cache[cache_key] = (time.monotonic() + ttl, self._copy_rows(rows, dicts=dicts))
+        return self._copy_rows(rows, dicts=dicts)
 
     @staticmethod
     def _write_reference(method: str, payload) -> str | None:
@@ -78,15 +122,24 @@ class FireflyClient:
         attrs = data["attributes"]
         return {"id": str(data["id"]), "name": attrs["name"], "type": attrs["type"]}
 
-    async def accounts(self) -> list[dict]:
-        return [self._account(row) for row in await self._list("accounts")]
+    async def accounts(self, account_type: str | None = None) -> list[dict]:
+        params = {"type": account_type} if account_type is not None else {}
+
+        async def load() -> list[dict]:
+            return [self._account(row) for row in await self._list("accounts", **params)]
+
+        return await self._cached(("accounts", account_type or "*"), load, dicts=True)
 
     async def categories(self) -> list[str]:
-        return [row["attributes"]["name"] for row in await self._list("categories")]
+        async def load() -> list[str]:
+            return [row["attributes"]["name"] for row in await self._list("categories")]
+
+        return await self._cached(("categories",), load, dicts=False)
 
     async def create_category(self, name: str) -> str:
         """Create a category and return its name as Firefly stored it."""
         result = await self._request("POST", "categories", json={"name": name})
+        self.clear_cache("categories")
         return result["data"]["attributes"]["name"]
 
     async def _category_row(self, name: str) -> dict:
@@ -100,12 +153,14 @@ class FireflyClient:
         """Rename a category and return its name as Firefly stored it."""
         row = await self._category_row(name)
         result = await self._request("PUT", f"categories/{row['id']}", json={"name": new_name})
+        self.clear_cache("categories")
         return result["data"]["attributes"]["name"]
 
     async def delete_category(self, name: str) -> None:
         """Delete a category; Firefly leaves its transactions without category."""
         row = await self._category_row(name)
         await self._request("DELETE", f"categories/{row['id']}")
+        self.clear_cache("categories")
 
     async def create_account(self, name: str, type: str) -> dict:
         if type not in {"expense", "revenue"}:
@@ -113,6 +168,7 @@ class FireflyClient:
         result = await self._request(
             "POST", "accounts", json={"name": name, "type": type, "currency_code": "COP"}
         )
+        self.clear_cache("accounts")
         return self._account(result["data"])
 
     async def create_liability(
@@ -136,11 +192,13 @@ class FireflyClient:
             "opening_balance": f"{-abs(opening_balance):.2f}", "opening_balance_date": opening_date.isoformat(),
             "currency_code": "COP", "active": True, "include_net_worth": True,
         })
+        self.clear_cache("accounts")
         return self._account(result["data"])
 
     async def update_account(self, account_id: str, fields: dict) -> None:
         """Partial ``PUT accounts/{id}``; the debts service only sends ``interest`` and ``interest_period`` (a rate change)."""
         await self._request("PUT", f"accounts/{account_id}", json=fields)
+        self.clear_cache("accounts")
 
     async def account_balance(self, account_id: str) -> dict | None:
         """``{type, balance}`` of one account (``balance`` is Firefly's signed ``current_balance``) or None when it does not exist."""
@@ -192,11 +250,17 @@ class FireflyClient:
 
     async def budgets(self) -> list[dict]:
         """Every budget as ``{id, name}``; the ledger editor resolves budgets by name."""
-        return [{"id": str(row["id"]), "name": row["attributes"]["name"]} for row in await self._list("budgets")]
+        async def load() -> list[dict]:
+            return [{"id": str(row["id"]), "name": row["attributes"]["name"]} for row in await self._list("budgets")]
+
+        return await self._cached(("budgets",), load, dicts=True)
 
     async def bills(self) -> list[dict]:
         """Every bill (recurring charge) as ``{id, name}``; the ledger editor resolves bills by name."""
-        return [{"id": str(row["id"]), "name": row["attributes"]["name"]} for row in await self._list("bills")]
+        async def load() -> list[dict]:
+            return [{"id": str(row["id"]), "name": row["attributes"]["name"]} for row in await self._list("bills")]
+
+        return await self._cached(("bills",), load, dicts=True)
 
     async def bills_status(self, start, end) -> list[dict]:
         """Active bills with what Firefly expects and has matched between two dates (inclusive), read only.
@@ -223,16 +287,19 @@ class FireflyClient:
     async def create_budget(self, name: str) -> dict:
         """Create an active budget; returns ``{id, name}``."""
         result = await self._request("POST", "budgets", json={"name": name, "active": True})
+        self.clear_cache("budgets")
         return {"id": str(result["data"]["id"]), "name": result["data"]["attributes"]["name"]}
 
     async def rename_budget(self, budget_id: str, name: str) -> dict:
         """Rename a budget (limits and transactions keep pointing at it); returns ``{id, name}`` as Firefly stores it."""
         result = await self._request("PUT", f"budgets/{budget_id}", json={"name": name})
+        self.clear_cache("budgets")
         return {"id": str(result["data"]["id"]), "name": result["data"]["attributes"]["name"]}
 
     async def delete_budget(self, budget_id: str) -> None:
         """Delete a budget with its limits; Firefly leaves its transactions without budget."""
         await self._request("DELETE", f"budgets/{budget_id}")
+        self.clear_cache("budgets")
 
     async def budget_limits(self, budget_id: str, start, end) -> list[dict]:
         """The limits of a budget that overlap the period, as ``{id, amount, start, end}`` (``amount`` Decimal, dates ``YYYY-MM-DD``)."""
@@ -249,6 +316,7 @@ class FireflyClient:
             "POST", f"budgets/{budget_id}/limits",
             json={"start": start.isoformat(), "end": end.isoformat(), "amount": f"{amount:.2f}", "currency_code": "COP"},
         )
+        self.clear_cache("budgets")
         return str(result["data"]["id"])
 
     async def update_budget_limit(self, budget_id: str, limit_id: str, start, end, amount: Decimal) -> None:
@@ -256,6 +324,7 @@ class FireflyClient:
             "PUT", f"budgets/{budget_id}/limits/{limit_id}",
             json={"start": start.isoformat(), "end": end.isoformat(), "amount": f"{amount:.2f}", "currency_code": "COP"},
         )
+        self.clear_cache("budgets")
 
     async def insight(self, start, end) -> dict:
         return await self._request(
@@ -276,14 +345,31 @@ class FireflyClient:
     async def budget_progress(self, start, end) -> list[dict]:
         """Active budgets with a limit in the period: ``[{name, spent, limit}]`` (COP, two decimals)."""
         params = {"start": start.isoformat(), "end": end.isoformat()}
+        active_budgets = [
+            budget for budget in await self._list("budgets")
+            if budget.get("attributes", {}).get("active") is not False
+        ]
+        if not active_budgets:
+            return []
+        gate = asyncio.Semaphore(_BUDGET_LIMIT_CONCURRENCY)
+
+        async def fetch_limits(budget_id) -> list[dict]:
+            async with gate:
+                return (await self._request("GET", f"budgets/{budget_id}/limits", params=params)).get("data", [])
+
+        limit_results = await asyncio.gather(
+            *(fetch_limits(budget["id"]) for budget in active_budgets),
+            return_exceptions=True,
+        )
+        for result in limit_results:
+            if isinstance(result, BaseException):
+                raise result
+
         insight = None
         rows = []
-        for budget in await self._list("budgets"):
+        for budget, raw_limits in zip(active_budgets, limit_results, strict=True):
             attrs = budget.get("attributes", {})
-            if attrs.get("active") is False:
-                continue
-            limits = (await self._request("GET", f"budgets/{budget['id']}/limits", params=params)).get("data", [])
-            limits = [row.get("attributes", {}) for row in limits]
+            limits = [row.get("attributes", {}) for row in raw_limits]
             limits = [row for row in limits if row.get("currency_code") in (None, "", "COP")]
             limit = sum((self._decimal(row.get("amount")) for row in limits), Decimal(0))
             if limit <= 0:
@@ -350,6 +436,7 @@ class FireflyClient:
     async def delete_account(self, account_id: str) -> None:
         """Delete one account. Firefly deletes its transactions too: callers must have checked it is empty."""
         await self._request("DELETE", f"accounts/{account_id}")
+        self.clear_cache("accounts")
 
     async def check_connection(self) -> bool:
         if not self.settings.firefly_base_url or not self.settings.firefly_api_token.get_secret_value():

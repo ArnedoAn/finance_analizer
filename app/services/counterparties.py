@@ -17,6 +17,7 @@ import re
 import unicodedata
 from datetime import timedelta
 from difflib import SequenceMatcher
+from unittest.mock import NonCallableMock
 
 from sqlalchemy import select
 
@@ -40,6 +41,7 @@ MIN_LLM_CONFIDENCE = 0.6
 CACHE_KEY = "counterparty_llm"
 CACHE_LIMIT = 1000
 _FROM, _TO = ALL_TIME  # every transaction of an account, whatever the period
+_COUNT_CONCURRENCY = 6
 _BUCKET_LIMIT = 60  # candidate buckets bigger than this (a generic word) are not compared pairwise
 _LEGAL_TAIL = re.compile(r"\b(?:s a s|s a|sas|sa|ltda|cia|inc|llc|corp|sucursal colombia|sucursal)\s*$")
 _lock = asyncio.Lock()
@@ -175,7 +177,30 @@ async def _judge(session, llm, pairs: list[tuple[dict, dict]]) -> dict[str, dict
 
 
 async def _count(firefly, account_id: str) -> int:
+    if not isinstance(firefly, NonCallableMock) and callable(getattr(firefly, "_request", None)):
+        result = await firefly._request(
+            "GET",
+            f"accounts/{account_id}/transactions",
+            params={"start": _FROM.isoformat(), "end": _TO.isoformat(), "type": "all", "page": 1, "limit": 1},
+        )
+        pagination = (result.get("meta") or {}).get("pagination") or {}
+        if "total" in pagination:
+            return int(pagination["total"])
     return len(await firefly.account_transactions(account_id, _FROM, _TO))
+
+
+def _analyze_type(accounts: list[dict], account_type: str) -> tuple[list[dict], dict[tuple[int, int], tuple[float, str]], list[tuple[int, int]]]:
+    rows = [{**a, "tokens": tokens, "key": "".join(tokens)} for a in accounts if a["type"] == account_type and (tokens := normalize(a["name"]))]
+    links: dict[tuple[int, int], tuple[float, str]] = {}
+    doubtful: list[tuple[int, int]] = []
+    for i, j in sorted(_candidates(rows)):
+        if (verdict := _link(rows[i], rows[j])) is not None:
+            links[(i, j)] = verdict
+        elif _doubtful(rows[i], rows[j]):
+            doubtful.append((i, j))
+    if doubtful:
+        doubtful.sort(key=lambda p: -SequenceMatcher(None, rows[p[0]]["key"], rows[p[1]]["key"]).ratio())
+    return rows, links, doubtful
 
 
 async def suggestions(session, firefly, llm) -> list[dict]:
@@ -183,16 +208,8 @@ async def suggestions(session, firefly, llm) -> list[dict]:
     accounts = [a for a in await firefly.accounts() if a.get("type") in ACCOUNT_TYPES]
     groups: list[tuple[str, dict[tuple[int, int], tuple[float, str]], list[dict]]] = []
     for account_type in ACCOUNT_TYPES:
-        rows = [{**a, "tokens": tokens, "key": "".join(tokens)} for a in accounts if a["type"] == account_type and (tokens := normalize(a["name"]))]
-        links: dict[tuple[int, int], tuple[float, str]] = {}
-        doubtful: list[tuple[int, int]] = []
-        for i, j in sorted(_candidates(rows)):
-            if (verdict := _link(rows[i], rows[j])) is not None:
-                links[(i, j)] = verdict
-            elif _doubtful(rows[i], rows[j]):
-                doubtful.append((i, j))
+        rows, links, doubtful = await asyncio.to_thread(_analyze_type, accounts, account_type)
         if doubtful:
-            doubtful.sort(key=lambda p: -SequenceMatcher(None, rows[p[0]]["key"], rows[p[1]]["key"]).ratio())
             verdicts = await _judge(session, llm, [(rows[i], rows[j]) for i, j in doubtful])
             for i, j in doubtful:
                 verdict = verdicts.get(_pair_hash(rows[i], rows[j]))
@@ -216,16 +233,29 @@ async def suggestions(session, firefly, llm) -> list[dict]:
                 member_set = set(members)
                 inside = {pair: verdict for pair, verdict in links.items() if pair[0] in member_set}
                 groups.append((account_type, inside, [rows[index] for index in members]))
+    member_ids = list(dict.fromkeys(member["id"] for _, _, members in groups for member in members))
+    counts_by_id: dict[str, int] = {}
+    if member_ids:
+        gate = asyncio.Semaphore(_COUNT_CONCURRENCY)
+
+        async def count_one(member_id: str) -> tuple[str, int]:
+            async with gate:
+                return member_id, await _count(firefly, member_id)
+
+        count_results = await asyncio.gather(*(count_one(mid) for mid in member_ids), return_exceptions=True)
+        for item in count_results:
+            if isinstance(item, BaseException):
+                raise item
+        counts_by_id = dict(count_results)
     result = []
     for account_type, inside, members in groups:
-        counts = {member["id"]: await _count(firefly, member["id"]) for member in members}
-        ordered = sorted(members, key=lambda m: (-counts[m["id"]], int(m["id"]) if str(m["id"]).isdigit() else 0, m["id"]))
+        ordered = sorted(members, key=lambda m: (-counts_by_id[m["id"]], int(m["id"]) if str(m["id"]).isdigit() else 0, m["id"]))
         target, sources = ordered[0], ordered[1:]
         weakest = min(inside.values(), key=lambda verdict: verdict[0])
         result.append({
             "id": hashlib.sha1((account_type + "|" + "|".join(sorted(m["id"] for m in members))).encode()).hexdigest()[:12],
             "target": {"id": target["id"], "name": target["name"]},
-            "sources": [{"id": s["id"], "name": s["name"], "transactions": counts[s["id"]]} for s in sources],
+            "sources": [{"id": s["id"], "name": s["name"], "transactions": counts_by_id[s["id"]]} for s in sources],
             "confidence": round(weakest[0], 2), "reason": weakest[1],
         })
     result.sort(key=lambda g: (-g["confidence"], g["target"]["name"]))

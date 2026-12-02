@@ -95,6 +95,7 @@ def parse_old_keys(value: str | None) -> tuple[bytes, ...]:
     return tuple(keys)
 
 
+@lru_cache(maxsize=32)
 def key_id(key: bytes) -> str:
     """Stable, non-reversible identifier of a key: 8 hex characters of its SHA-256."""
     return hashlib.sha256(key).hexdigest()[:KEY_ID_CHARS]
@@ -110,6 +111,7 @@ def token_key_id(token: str) -> str | None:
     return kid if is_encrypted(token) and separator and len(kid) == KEY_ID_CHARS else None
 
 
+@lru_cache(maxsize=32)
 def _cipher(key: bytes) -> AESGCM:
     if len(key) != KEY_BYTES:
         raise ValueError("AES-256-GCM requires a 32-byte key")

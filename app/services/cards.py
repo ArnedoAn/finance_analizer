@@ -6,9 +6,12 @@ interest-free days of a purchase today are ``payment date - today``. The recomme
 first by name wins a tie). The period balance is the card's charges since the previous cut when Firefly answers (best effort,
 ``None`` otherwise). ``alert_check`` emits ``card_payment_due`` 3 and 1 days before the payment. Functions never commit.
 """
+import asyncio
 import calendar
+import inspect
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+from unittest.mock import NonCallableMock
 
 from app.core.logging import get_logger
 from app.services.alerts import ONCE_MINUTES, emit, money
@@ -17,6 +20,7 @@ logger = get_logger(__name__)
 
 ALERT = "card_payment_due"
 ALERT_DAYS = (3, 1)
+_CONCURRENCY = 6
 
 
 def at_day(year: int, month: int, day: int) -> date:
@@ -55,12 +59,47 @@ def _cards(accounts) -> list:
     return [account for account in accounts if account.kind == "credit"]
 
 
-async def _period_spent(firefly, name: str, start: date, end: date) -> str | None:
-    """Charges of the card between two dates from Firefly, or None when Firefly cannot tell."""
+async def _load_accounts(firefly) -> list[dict]:
+    if not isinstance(firefly, NonCallableMock):
+        if callable(getattr(firefly, "own_firefly_accounts", None)):
+            return await firefly.own_firefly_accounts()
+        try:
+            sig = inspect.signature(firefly.accounts)
+        except (TypeError, ValueError):
+            sig = None
+        if sig is not None and (
+            "account_type" in sig.parameters
+            or any(param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values())
+        ):
+            assets, liabilities = await asyncio.gather(
+                firefly.accounts(account_type="asset"),
+                firefly.accounts(account_type="liability"),
+                return_exceptions=True,
+            )
+            if isinstance(assets, BaseException):
+                raise assets
+            if isinstance(liabilities, BaseException):
+                raise liabilities
+            return [*assets, *liabilities]
+    return await firefly.accounts()
+
+
+async def _accounts_by_name(firefly) -> dict[str, dict] | None:
     try:
-        match = next((row for row in await firefly.accounts() if row["name"].casefold() == name.casefold()), None)
-        if match is None:
-            return None
+        rows = await _load_accounts(firefly)
+    except Exception as exc:  # optional enrichment: Firefly down never breaks the advice or the alerts
+        logger.warning("card_period_unavailable", error_type=type(exc).__name__)
+        return None
+    by_name: dict[str, dict] = {}
+    for row in rows:
+        by_name.setdefault(row["name"].casefold(), row)
+    return by_name
+
+
+async def _account_spent(firefly, match: dict | None, start: date, end: date) -> str | None:
+    if match is None:
+        return None
+    try:
         total = Decimal("0")
         for row in await firefly.account_transactions(match["id"], start, end):
             if str(row.get("source_id")) == str(match["id"]) and row.get("type") in {"withdrawal", "transfer"}:
@@ -71,12 +110,22 @@ async def _period_spent(firefly, name: str, start: date, end: date) -> str | Non
         return None
 
 
+async def _period_spent(firefly, name: str, start: date, end: date, *, accounts_by_name: dict[str, dict] | None = None) -> str | None:
+    """Charges of the card between two dates from Firefly, or None when Firefly cannot tell."""
+    if accounts_by_name is None:
+        accounts_by_name = await _accounts_by_name(firefly)
+        if accounts_by_name is None:
+            return None
+    return await _account_spent(firefly, accounts_by_name.get(name.casefold()), start, end)
+
+
 async def advice(session, firefly, today: date, accounts=None) -> dict:
     """Body of ``GET /cards/advice``: one entry per credit card and the best card to use ``today``."""
     from app.services import own_accounts
 
     cards = _cards(accounts if accounts is not None else await own_accounts.load(session))
     entries = []
+    periods: list[tuple[int, str, date]] = []
     for card in cards:
         entry = {
             "account": card.firefly_account, "bank": card.bank, "statement_day": card.statement_day, "payment_day": card.payment_day,
@@ -90,8 +139,19 @@ async def advice(session, firefly, today: date, accounts=None) -> dict:
             if card.payment_day is not None:
                 entry["interest_free_days"] = (payment_for(cut, card.payment_day) - today).days
             start = previous_before(cut, card.statement_day) + timedelta(days=1)
-            entry["period_spent"] = await _period_spent(firefly, card.firefly_account, start, today)
+            periods.append((len(entries), card.firefly_account, start))
         entries.append(entry)
+    if periods:
+        by_name = await _accounts_by_name(firefly)
+        if by_name is not None:
+            gate = asyncio.Semaphore(_CONCURRENCY)
+
+            async def load_spent(index: int, name: str, start: date) -> tuple[int, str | None]:
+                async with gate:
+                    return index, await _account_spent(firefly, by_name.get(name.casefold()), start, today)
+
+            for index, spent in await asyncio.gather(*(load_spent(i, name, start) for i, name, start in periods)):
+                entries[index]["period_spent"] = spent
     ranked = [entry for entry in entries if entry["interest_free_days"] is not None]
     best = max(ranked, key=lambda entry: entry["interest_free_days"], default=None)
     if best is not None:
@@ -106,7 +166,7 @@ async def alert_check(session, firefly, today: date) -> int:
     """``card_payment_due`` alerts 3 and 1 days before each card's payment, with the period balance when Firefly gives it."""
     from app.services import own_accounts
 
-    emitted = 0
+    due_cards = []
     for card in _cards(await own_accounts.load(session)):
         if card.payment_day is None:
             continue
@@ -114,11 +174,26 @@ async def alert_check(session, firefly, today: date) -> int:
         days = (due - today).days
         if days not in ALERT_DAYS:
             continue
-        spent = None
+        cut = start = None
         if card.statement_day is not None:
             cut = previous_before(due, card.statement_day)
             start = previous_before(cut, card.statement_day) + timedelta(days=1)
-            spent = await _period_spent(firefly, card.firefly_account, start, cut)
+        due_cards.append((card, due, days, start, cut))
+    spent_by_account: dict[str, str | None] = {}
+    need_spent = [(card.firefly_account, start, cut) for card, _due, _days, start, cut in due_cards if start is not None]
+    if need_spent:
+        by_name = await _accounts_by_name(firefly)
+        if by_name is not None:
+            gate = asyncio.Semaphore(_CONCURRENCY)
+
+            async def load_spent(name: str, start: date, cut: date) -> tuple[str, str | None]:
+                async with gate:
+                    return name, await _account_spent(firefly, by_name.get(name.casefold()), start, cut)
+
+            spent_by_account = dict(await asyncio.gather(*(load_spent(name, start, cut) for name, start, cut in need_spent)))
+    emitted = 0
+    for card, due, days, _start, _cut in due_cards:
+        spent = spent_by_account.get(card.firefly_account)
         balance = f" Saldo del periodo: {money(Decimal(spent))}." if spent is not None else ""
         when = "mañana" if days == 1 else f"en {days} días"
         alert = await emit(

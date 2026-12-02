@@ -7,7 +7,7 @@ are per-device (contract section 1): only their SHA-256 hash is stored and the
 import hashlib
 import secrets
 from collections import OrderedDict, deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from time import monotonic
 from typing import Annotated
@@ -28,10 +28,43 @@ from app.services.processor import Processor
 SCOPES = ("ingest", "read", "review", "admin")
 LEGACY_PHONE_DEVICE = "phone-legacy"
 LAST_USED_INTERVAL = timedelta(minutes=1)
+DEVICE_CACHE_TTL_SECONDS = 30.0
+DEVICE_CACHE_MAX_ENTRIES = 256
 
 _firefly: FireflyClient | None = None
 _llm: LLMClient | None = None
 _auth_failures: OrderedDict[str, deque[float]] = OrderedDict()
+
+
+@dataclass(frozen=True)
+class _DeviceSnapshot:
+    id: int
+    name: str
+    scopes: frozenset[str]
+    revoked_at: datetime | None
+    expires_at: datetime | None
+    last_used_at: datetime | None
+
+
+_device_cache: OrderedDict[str, tuple[_DeviceSnapshot, float]] = OrderedDict()
+
+
+def invalidate_device_cache(device_id: int | None = None) -> None:
+    """Drop cached device auth snapshots (all entries, or only those matching ``device_id``)."""
+    if device_id is None:
+        _device_cache.clear()
+        return
+    for key_hash in [k for k, (snapshot, _) in _device_cache.items() if snapshot.id == device_id]:
+        _device_cache.pop(key_hash, None)
+
+
+def _cache_put(key_hash: str, snapshot: _DeviceSnapshot, expires_mono: float | None = None) -> _DeviceSnapshot:
+    until = monotonic() + DEVICE_CACHE_TTL_SECONDS if expires_mono is None else expires_mono
+    _device_cache[key_hash] = (snapshot, until)
+    _device_cache.move_to_end(key_hash)
+    while len(_device_cache) > DEVICE_CACHE_MAX_ENTRIES:
+        _device_cache.popitem(last=False)
+    return snapshot
 
 
 @dataclass(frozen=True)
@@ -87,30 +120,60 @@ async def _adopt_legacy_phone_key(db: AsyncSession, key_hash: str) -> Device | N
     return await _find_device(db, key_hash)
 
 
-async def _touch_last_used(db: AsyncSession, device: Device, now: datetime) -> None:
-    # Write at most once per interval per device; the conditional UPDATE also
-    # keeps concurrent requests from each writing.
-    if device.last_used_at is not None and now - device.last_used_at < LAST_USED_INTERVAL:
-        return
-    await db.execute(
-        update(Device)
-        .where(Device.id == device.id, or_(Device.last_used_at.is_(None), Device.last_used_at < now - LAST_USED_INTERVAL))
-        .values(last_used_at=now)
-    )
-    await db.commit()
-
-
-async def _device_principal(db: AsyncSession, supplied: str) -> Principal | None:
+async def _get_device_snapshot(db: AsyncSession, key_hash: str) -> _DeviceSnapshot | None:
+    now_mono = monotonic()
+    cached = _device_cache.get(key_hash)
+    if cached is not None:
+        snapshot, until = cached
+        if now_mono < until:
+            _device_cache.move_to_end(key_hash)
+            return snapshot
+        _device_cache.pop(key_hash, None)
     settings = get_settings()
-    key_hash = hash_secret(supplied)
     device = await _find_device(db, key_hash)
     if device is None and settings.phone_api_key is not None and key_hash == hash_secret(settings.phone_api_key.get_secret_value()):
         device = await _adopt_legacy_phone_key(db, key_hash)
-    now = now_utc()
-    if device is None or device.revoked_at is not None or (device.expires_at is not None and device.expires_at <= now):
+    if device is None:
         return None
-    await _touch_last_used(db, device, now)
-    return Principal(device.id, device.name, frozenset(device.scopes))
+    snapshot = _DeviceSnapshot(
+        id=device.id,
+        name=device.name,
+        scopes=frozenset(device.scopes),
+        revoked_at=device.revoked_at,
+        expires_at=device.expires_at,
+        last_used_at=device.last_used_at,
+    )
+    return _cache_put(key_hash, snapshot)
+
+
+async def _touch_last_used(db: AsyncSession, key_hash: str, snapshot: _DeviceSnapshot, now: datetime) -> None:
+    # Write at most once per interval per device; the conditional UPDATE also
+    # keeps concurrent requests from each writing.
+    if snapshot.last_used_at is not None and now - snapshot.last_used_at < LAST_USED_INTERVAL:
+        return
+    result = await db.execute(
+        update(Device)
+        .where(Device.id == snapshot.id, or_(Device.last_used_at.is_(None), Device.last_used_at < now - LAST_USED_INTERVAL))
+        .values(last_used_at=now)
+        .execution_options(_device_touch=True)
+    )
+    await db.commit()
+    updated_at = now
+    if not result.rowcount:
+        updated_at = await db.scalar(select(Device.last_used_at).where(Device.id == snapshot.id)) or now
+    cached = _device_cache.get(key_hash)
+    if cached is not None and cached[0].id == snapshot.id:
+        _cache_put(key_hash, replace(cached[0], last_used_at=updated_at), expires_mono=cached[1])
+
+
+async def _device_principal(db: AsyncSession, supplied: str) -> Principal | None:
+    key_hash = hash_secret(supplied)
+    snapshot = await _get_device_snapshot(db, key_hash)
+    now = now_utc()
+    if snapshot is None or snapshot.revoked_at is not None or (snapshot.expires_at is not None and snapshot.expires_at <= now):
+        return None
+    await _touch_last_used(db, key_hash, snapshot, now)
+    return Principal(snapshot.id, snapshot.name, snapshot.scopes)
 
 
 async def authenticate(request: Request, x_api_key: str | None, db: AsyncSession) -> Principal:
@@ -190,9 +253,17 @@ def get_processor(db: Annotated[AsyncSession, Depends(get_db)]) -> Processor:
 
 async def cleanup_clients():
     global _firefly, _llm
+    from app.clients.trm import close_trm_client
+    from app.clients.vision import close_vision_client
+    from app.services.ai_budget import close_go_usage_client
+
+    invalidate_device_cache()
     if _firefly is not None:
         await _firefly.close()
         _firefly = None
     if _llm is not None:
         await _llm.close()
         _llm = None
+    await close_vision_client()
+    await close_trm_client()
+    await close_go_usage_client()

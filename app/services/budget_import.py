@@ -13,6 +13,7 @@ task, never braked). Amounts follow the Colombian format («$1.500.000», «1.50
 a month is missing or different, ``unchanged``) and, unless ``dry_run``, writes the budgets and the limits of the month and the
 ``repeat_months`` after it. It is idempotent: running it twice leaves nothing to change.
 """
+import asyncio
 import csv
 import io
 import re
@@ -101,40 +102,40 @@ def _number(text: str) -> str:
 
 def _xlsx_rows(data: bytes) -> list[list[str | None]]:
     try:
-        archive = zipfile.ZipFile(io.BytesIO(data))
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            parts = {info.filename: info for info in archive.infolist()}
+
+            def read(name: str) -> bytes | None:
+                info = parts.get(name)
+                if info is None:
+                    return None
+                if info.file_size > MAX_PART_BYTES:
+                    raise _invalid("El archivo es demasiado grande.")
+                return archive.read(info)
+
+            shared: list[str] = []
+            if raw := read("xl/sharedStrings.xml"):
+                shared = ["".join(t.text or "" for t in si.iter() if _local(t.tag) == "t") for si in _xml(raw).iter() if _local(si.tag) == "si"]
+            paths: list[str] = []
+            workbook, rels = read("xl/workbook.xml"), read("xl/_rels/workbook.xml.rels")
+            if workbook and rels:
+                targets = {rel.get("Id"): rel.get("Target") for rel in _xml(rels).iter() if _local(rel.tag) == "Relationship"}
+                for sheet in _xml(workbook).iter():
+                    if _local(sheet.tag) != "sheet":
+                        continue
+                    target = targets.get(next((value for key, value in sheet.attrib.items() if key.endswith("}id")), None))
+                    if target:
+                        paths.append(target.lstrip("/") if target.startswith("/") else "xl/" + target)
+            paths = paths or sorted(name for name in parts if name.startswith("xl/worksheets/sheet") and name.endswith(".xml"))
+            for path in paths:
+                if (raw := read(path)) is None:
+                    continue
+                rows = _sheet_rows(_xml(raw), shared)
+                if len(rows) >= 2:
+                    return rows
+            raise _invalid("No encontré una hoja con datos en el archivo.")
     except zipfile.BadZipFile:
         raise _invalid() from None
-    parts = {info.filename: info for info in archive.infolist()}
-
-    def read(name: str) -> bytes | None:
-        info = parts.get(name)
-        if info is None:
-            return None
-        if info.file_size > MAX_PART_BYTES:
-            raise _invalid("El archivo es demasiado grande.")
-        return archive.read(info)
-
-    shared: list[str] = []
-    if raw := read("xl/sharedStrings.xml"):
-        shared = ["".join(t.text or "" for t in si.iter() if _local(t.tag) == "t") for si in _xml(raw).iter() if _local(si.tag) == "si"]
-    paths: list[str] = []
-    workbook, rels = read("xl/workbook.xml"), read("xl/_rels/workbook.xml.rels")
-    if workbook and rels:
-        targets = {rel.get("Id"): rel.get("Target") for rel in _xml(rels).iter() if _local(rel.tag) == "Relationship"}
-        for sheet in _xml(workbook).iter():
-            if _local(sheet.tag) != "sheet":
-                continue
-            target = targets.get(next((value for key, value in sheet.attrib.items() if key.endswith("}id")), None))
-            if target:
-                paths.append(target.lstrip("/") if target.startswith("/") else "xl/" + target)
-    paths = paths or sorted(name for name in parts if name.startswith("xl/worksheets/sheet") and name.endswith(".xml"))
-    for path in paths:
-        if (raw := read(path)) is None:
-            continue
-        rows = _sheet_rows(_xml(raw), shared)
-        if len(rows) >= 2:
-            return rows
-    raise _invalid("No encontré una hoja con datos en el archivo.")
 
 
 def _sheet_rows(root, shared: list[str]) -> list[list[str | None]]:
@@ -336,7 +337,7 @@ async def run(session, firefly, llm, principal, *, filename, data: bytes, month:
         raise BudgetImportError(422, "El mes debe tener la forma AAAA-MM.", "invalid_month")
     if not 0 <= repeat_months <= MAX_REPEAT:
         raise BudgetImportError(422, f"repeat_months debe estar entre 0 y {MAX_REPEAT}.", "invalid_repeat")
-    rows = read_table(filename, data)
+    rows = await asyncio.to_thread(read_table, filename, data)
     columns = await detect_columns(session, llm, rows)
     budgets, skipped = plan_rows(rows, columns)
     if not budgets:

@@ -8,7 +8,14 @@ from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field, StringConstraints
 from sqlalchemy import select, update
 
-from app.api.dependencies import ADMIN, SCOPES, Principal, _record_failure, hash_secret
+from app.api.dependencies import (
+    ADMIN,
+    SCOPES,
+    Principal,
+    _record_failure,
+    hash_secret,
+    invalidate_device_cache,
+)
 from app.api.routers.common import DB
 from app.core.config import get_settings
 from app.core.timezone import now_utc
@@ -179,4 +186,5 @@ async def revoke_device(device_id: int, db: DB, principal: Annotated[Principal, 
         device.revoked_at = now_utc()
         await audit.record(db, action="device.revoke", target_type="device", target_id=device.id, detail={"name": device.name}, principal=principal)
         await db.commit()
+    invalidate_device_cache(device_id)
     return {"revoked": True}

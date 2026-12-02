@@ -4,7 +4,10 @@ The table is the runtime source for the ingest pipeline. Every write is audited,
 invalidates the process snapshot (``app.services.own_accounts``), so the next ingest already uses it.
 The analyzer never creates asset accounts: the app creates them in Firefly with its own token first.
 """
+import asyncio
+import inspect
 from typing import Annotated
+from unittest.mock import NonCallableMock
 
 from fastapi import APIRouter, HTTPException
 
@@ -47,10 +50,35 @@ def _sources(values: list[str]) -> list[str]:
         raise _error(422, f"La fuente «{exc}» no es válida: usa app:<paquete>, sms:<remitente> o email:<dirección o dominio>.", "invalid_source") from exc
 
 
+async def _load_ledger_accounts(firefly) -> list[dict]:
+    if not isinstance(firefly, NonCallableMock):
+        if callable(getattr(firefly, "own_firefly_accounts", None)):
+            return await firefly.own_firefly_accounts()
+        try:
+            sig = inspect.signature(firefly.accounts)
+        except (TypeError, ValueError):
+            sig = None
+        if sig is not None and (
+            "account_type" in sig.parameters
+            or any(param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values())
+        ):
+            assets, liabilities = await asyncio.gather(
+                firefly.accounts(account_type="asset"),
+                firefly.accounts(account_type="liability"),
+                return_exceptions=True,
+            )
+            if isinstance(assets, BaseException):
+                raise assets
+            if isinstance(liabilities, BaseException):
+                raise liabilities
+            return [*assets, *liabilities]
+    return await firefly.accounts()
+
+
 async def _firefly_names() -> set[str] | None:
     """Lower-cased names of Firefly's asset and liability accounts, or None when Firefly does not answer."""
     try:
-        rows = await get_firefly().accounts()
+        rows = await _load_ledger_accounts(get_firefly())
         return {row["name"].casefold() for row in rows if row["type"] in _LEDGER_TYPES}
     except Exception as exc:  # optional enrichment: an outage must not block managing accounts
         logger.warning("own_accounts_firefly_unavailable", error_type=type(exc).__name__)

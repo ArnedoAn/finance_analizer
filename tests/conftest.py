@@ -11,7 +11,7 @@ from uuid import uuid4
 import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import text
+from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
@@ -20,8 +20,10 @@ os.environ["PHONE_API_KEY"] = "test-phone-key-01234567890123456789"
 os.environ["SCHEDULER_ENABLED"] = "false"
 os.environ["FIELD_ENCRYPTION_KEY"] = base64.b64encode(os.urandom(32)).decode()
 
+from app.api.dependencies import invalidate_device_cache
 from app.core.config import Settings, get_settings
 from app.db.models import Base, OwnAccountRow
+from app.db.models_devices import Device
 from app.db.models_flags import RuntimeFlag
 from app.parsers import Extraction
 from app.services import own_accounts
@@ -39,7 +41,9 @@ def settings(monkeypatch):
     )
     monkeypatch.setattr("app.api.dependencies.get_settings", lambda: config)
     own_accounts.invalidate()  # the process snapshot must never leak from one test's database into the next
+    invalidate_device_cache()
     yield config
+    invalidate_device_cache()
     own_accounts.invalidate()
     get_settings.cache_clear()
 
@@ -106,6 +110,18 @@ async def db(settings) -> AsyncGenerator[AsyncSession, None]:
             session.add(RuntimeFlag(key="ai_second_opinion", value={"enabled": False}))
             await session.commit()
             own_accounts.invalidate()
+
+            @event.listens_for(session.sync_session, "do_orm_execute")
+            def _invalidate_device_cache_on_direct_last_used_update(orm_execute_state):
+                stmt = orm_execute_state.statement
+                if (
+                    orm_execute_state.is_update
+                    and not orm_execute_state.execution_options.get("_device_touch")
+                    and getattr(getattr(stmt, "table", None), "name", None) == Device.__tablename__
+                    and any(getattr(col, "key", None) == "last_used_at" for col in (stmt._values or ()))
+                ):
+                    invalidate_device_cache()
+
             yield session
     finally:
         async with engine.begin() as connection:
@@ -196,6 +212,7 @@ async def client(db, settings, service, monkeypatch) -> AsyncGenerator[AsyncClie
         yield db
 
     _auth_failures.clear()
+    invalidate_device_cache()
     ingest._recent_events.clear()
     app.dependency_overrides[get_db] = isolated_db
     app.dependency_overrides[get_settings] = lambda: settings
@@ -207,4 +224,5 @@ async def client(db, settings, service, monkeypatch) -> AsyncGenerator[AsyncClie
         await assistant_runs.shutdown()
         app.dependency_overrides.clear()
         _auth_failures.clear()
+        invalidate_device_cache()
         ingest._recent_events.clear()

@@ -8,6 +8,7 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from sqlalchemy import func, select
+from sqlalchemy.orm import defer
 
 from app.api.dependencies import READ, ReviewPrincipal, get_firefly
 from app.api.routers.common import DB, Service, get_item, item_data
@@ -78,7 +79,11 @@ async def widgets_summary(db: DB, service: Service):
     forecast = await reports.forecast(db, settings)
     pending = await db.scalar(select(func.count()).select_from(InboxItem).where(InboxItem.status == "needs_review"))
     recent = (await db.scalars(
-        select(InboxItem).where(InboxItem.status == "created").order_by(InboxItem.occurred_at.desc(), InboxItem.id.desc()).limit(5)
+        select(InboxItem)
+        .options(defer(InboxItem.raw_text))
+        .where(InboxItem.status == "created")
+        .order_by(InboxItem.occurred_at.desc(), InboxItem.id.desc())
+        .limit(5)
     )).all()
     today = now.astimezone(service.zone).date()
     return {

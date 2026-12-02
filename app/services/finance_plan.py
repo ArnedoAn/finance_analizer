@@ -4,6 +4,7 @@
 incomes are expected (the conservative plan); extras count as received when they arrive. The suggestion splits the
 available money plus the extras received and not yet paid into debts (``debts.suggest_allocations``).
 """
+import asyncio
 import calendar
 import re
 from datetime import date, datetime, time
@@ -61,9 +62,17 @@ async def month_plan(session, firefly, settings, month: str | None) -> dict:
             received[kind] += item.amount
 
     rows = await debts.active(session)
-    balances = {row.id: await debts.balance_of(firefly, row) for row in rows}
+    balances_res, progress_res = await asyncio.gather(
+        debts.balances_of(firefly, rows),
+        firefly.budget_progress(first, last),
+        return_exceptions=True,
+    )
+    for result in (balances_res, progress_res):
+        if isinstance(result, BaseException):
+            raise result
+    balances, progress = balances_res, progress_res
     installments = sum((debts.monthly_outflow(row, balances[row.id], on) for row in rows), ZERO)
-    budget_total = sum((entry["limit"] for entry in await firefly.budget_progress(first, last)), ZERO)
+    budget_total = sum((entry["limit"] for entry in progress), ZERO)
 
     expected_total = fixed_cop + usd_in_cop
     available = expected_total - budget_total - installments
@@ -72,7 +81,10 @@ async def month_plan(session, firefly, settings, month: str | None) -> dict:
     paid = sum((m.amount for m in movements if m.transaction_type == "transfer" and (m.destination_account or "").casefold() in names and m.amount), ZERO)
     scheduled = sum((debts.installment_or_zero(row, balances[row.id], on) for row in rows), ZERO)
     unallocated = max(ZERO, received["variable"] - max(ZERO, paid - scheduled))
-    suggestion = debts.suggest_allocations(await debts.plan_inputs(session, firefly, settings), max(ZERO, available) + unallocated)
+    suggestion = debts.suggest_allocations(
+        await debts.plan_inputs(session, firefly, settings, rows=rows, balances=balances),
+        max(ZERO, available) + unallocated,
+    )
     return {
         "month": f"{first.year:04d}-{first.month:02d}",
         "income_expected": {

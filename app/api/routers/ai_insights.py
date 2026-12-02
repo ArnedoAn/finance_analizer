@@ -7,11 +7,11 @@ Errors are ``{"detail", "code"}``. The owner's own requests (search, narrative o
 from decimal import Decimal
 from typing import Annotated
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.api.dependencies import READ, ReviewPrincipal
-from app.api.routers.common import DB, Service
+from app.api.routers.common import DB, Service, etag_json
 from app.services import (
     ai_categorize,
     ai_features,
@@ -89,13 +89,13 @@ async def parse_search(body: SearchBody, db: DB, service: Service):
 
 
 @router.get("/reports/narrative", dependencies=[READ])
-async def get_narrative(db: DB, month: Annotated[str | None, Query()] = None):
+async def get_narrative(request: Request, db: DB, month: Annotated[str | None, Query()] = None):
     if month is not None and not snapshots.valid_month(month):
         raise _error(422, "invalid_month", "El mes debe tener el formato AAAA-MM.")
     row = await ai_narrative.get(db, month)
     if row is None:
         raise _error(404, "narrative_not_found", "Todavía no hay informe narrado para ese mes.")
-    return ai_narrative.public(row)
+    return etag_json(request, ai_narrative.public(row))
 
 
 @router.post("/reports/narrative")

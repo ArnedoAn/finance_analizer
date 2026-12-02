@@ -13,6 +13,7 @@ from decimal import ROUND_HALF_UP, Decimal
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, select
+from sqlalchemy.orm import defer
 
 from app.core.timezone import now_utc
 from app.db.models import InboxItem
@@ -69,6 +70,7 @@ async def _ledger(session, settings, first: date, last: date, tag: str | None, t
     finish = datetime.combine(last + timedelta(days=1), time.min, zone).astimezone(UTC)
     rows = (await session.scalars(
         select(InboxItem)
+        .options(defer(InboxItem.raw_text))
         .where(
             InboxItem.status == "created", InboxItem.amount.is_not(None), InboxItem.transaction_type.in_(types),
             InboxItem.occurred_at >= begin, InboxItem.occurred_at < finish,

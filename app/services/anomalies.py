@@ -12,6 +12,7 @@ from statistics import fmean, pstdev
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
+from sqlalchemy.orm import defer
 
 from app.core.timezone import now_utc
 from app.db.models import InboxItem
@@ -160,10 +161,14 @@ async def detect(session, settings, since=None) -> list[dict]:
     - ``price_increase``: subscriptions flagged by ``reports.subscriptions``.
     """
     since = since or now_utc() - timedelta(days=DEFAULT_SINCE_DAYS)
-    rows = (await session.scalars(select(InboxItem).where(
-        InboxItem.status.in_(OPEN_STATUSES), InboxItem.amount.is_not(None),
-        InboxItem.occurred_at >= since - timedelta(days=HISTORY_DAYS),
-    ))).all()
+    rows = (await session.scalars(
+        select(InboxItem)
+        .options(defer(InboxItem.raw_text))
+        .where(
+            InboxItem.status.in_(OPEN_STATUSES), InboxItem.amount.is_not(None),
+            InboxItem.occurred_at >= since - timedelta(days=HISTORY_DAYS),
+        )
+    )).all()
     expenses = [item for item in rows if item.transaction_type == "withdrawal"]
     history = [item for item in expenses if item.status == "created"]
     by_category, everything = defaultdict(list), defaultdict(list)

@@ -47,6 +47,10 @@ PEAK_POLICIES = ("ask", "wait", "run")
 DEFAULT_PEAK_POLICY = "ask"
 
 _refresh_lock = asyncio.Lock()
+_go_client: httpx.AsyncClient | None = None
+_go_client_loop: asyncio.AbstractEventLoop | None = None
+_go_client_factory = None
+_GO_TIMEOUT = 15
 
 
 def _clock() -> datetime:
@@ -164,15 +168,56 @@ def _percent(data, window: str) -> float | None:
         return None
 
 
+def _acquire_go_usage_client() -> tuple[httpx.AsyncClient, httpx.AsyncClient | None]:
+    """Return a lazily-initialized shared AsyncClient for OpenCode Go usage checks."""
+    global _go_client, _go_client_loop, _go_client_factory
+    loop = asyncio.get_running_loop()
+    factory = httpx.AsyncClient
+    if (
+        _go_client is not None
+        and not getattr(_go_client, "is_closed", False)
+        and _go_client_loop is loop
+        and _go_client_factory is factory
+    ):
+        return _go_client, None
+    stale = _go_client if (_go_client is not None and _go_client_loop is loop and not getattr(_go_client, "is_closed", False)) else None
+    _go_client = factory(timeout=_GO_TIMEOUT)
+    _go_client_loop = loop
+    _go_client_factory = factory
+    return _go_client, stale
+
+
+async def close_go_usage_client() -> None:
+    """Close and clear the shared OpenCode Go usage HTTP client (for lifespan shutdown or async test cleanup)."""
+    global _go_client, _go_client_loop, _go_client_factory
+    client, loop = _go_client, _go_client_loop
+    _go_client = _go_client_loop = _go_client_factory = None
+    if client is not None and not getattr(client, "is_closed", False) and hasattr(client, "aclose"):
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if loop is None or loop is running:
+            await client.aclose()
+
+
+def reset_go_usage_client() -> None:
+    """Synchronously clear the shared OpenCode Go usage HTTP client reference (for test isolation)."""
+    global _go_client, _go_client_loop, _go_client_factory
+    _go_client = _go_client_loop = _go_client_factory = None
+
+
 async def fetch_go_usage(settings) -> dict:
     """The raw ``usage`` document of OpenCode Go for the server's LLM key (raises on any failure)."""
     key = settings.llm_api_key.get_secret_value()
     if not key:
         raise RuntimeError("no LLM key")
-    async with httpx.AsyncClient(timeout=15) as client:
-        response = await client.get(GO_USAGE_URL, headers={"Authorization": f"Bearer {key}", "User-Agent": settings.llm_user_agent})
-        response.raise_for_status()
-        data = response.json()
+    client, stale = _acquire_go_usage_client()
+    if stale is not None and hasattr(stale, "aclose"):
+        await stale.aclose()
+    response = await client.get(GO_USAGE_URL, headers={"Authorization": f"Bearer {key}", "User-Agent": settings.llm_user_agent})
+    response.raise_for_status()
+    data = response.json()
     if not isinstance(data, dict):
         raise ValueError("Expected a JSON object")
     return data

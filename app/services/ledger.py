@@ -504,7 +504,16 @@ async def _named(lookup) -> dict:
     return {row["name"].casefold(): row for row in await lookup()}
 
 
-async def resolve(processor, draft: LedgerDraft, *, create_accounts: bool = True) -> dict:
+async def resolve(
+    processor,
+    draft: LedgerDraft,
+    *,
+    create_accounts: bool = True,
+    accounts: list[dict] | None = None,
+    categories: dict[str, str] | None = None,
+    budgets: dict[str, dict] | None = None,
+    bills: dict[str, dict] | None = None,
+) -> dict:
     """Validate ``draft`` against the ledger (contract section 15) and return its version. Own accounts are never created;
     with ``create_accounts=False`` neither are the merchant and income accounts (a dry run that writes nothing)."""
     kind = (draft.type or "").strip()
@@ -519,14 +528,23 @@ async def resolve(processor, draft: LedgerDraft, *, create_accounts: bool = True
         raise _invalid(f"Un movimiento debe tener entre 1 y {MAX_SPLITS} divisiones.")
     date = _date(draft.date, processor.zone)
     maximum = processor.settings.max_amount_cop
-    accounts = await processor.accounts()
-    categories = {name.casefold(): name for name in await processor.categories()}
-    budgets = await _named(processor.firefly.budgets) if any(_opt(split.budget) for split in draft.splits) else {}
-    bills = await _named(processor.firefly.bills) if any(_opt(split.bill) for split in draft.splits) else {}
+    resolved_accounts = await processor.accounts() if accounts is None else accounts
+    resolved_categories = {name.casefold(): name for name in await processor.categories()} if categories is None else categories
+    if budgets is None:
+        resolved_budgets = await _named(processor.firefly.budgets) if any(_opt(split.budget) for split in draft.splits) else {}
+    else:
+        resolved_budgets = budgets
+    if bills is None:
+        resolved_bills = await _named(processor.firefly.bills) if any(_opt(split.bill) for split in draft.splits) else {}
+    else:
+        resolved_bills = bills
     rows, pendings = [], []
     for number, split in enumerate(draft.splits, 1):
         try:
-            row, pending = _split_row(kind, split, single=count == 1, accounts=accounts, categories=categories, budgets=budgets, bills=bills, maximum=maximum)
+            row, pending = _split_row(
+                kind, split, single=count == 1, accounts=resolved_accounts, categories=resolved_categories,
+                budgets=resolved_budgets, bills=resolved_bills, maximum=maximum,
+            )
         except LedgerError as exc:
             if count == 1:
                 raise
@@ -807,13 +825,15 @@ async def delete(db, processor, firefly_id: str, principal) -> LedgerChange:
     return change
 
 
-async def _bulk_operations(processor, changes: LedgerBulkSet) -> dict:
+async def _bulk_operations(processor, changes: LedgerBulkSet, *, catalog: dict | None = None) -> dict:
     operations = {}
     category = changes.category.strip() if changes.category is not None else None
     if category is not None:
         if not category:
             raise _invalid("La categoría no puede estar vacía.")
         known = {name.casefold(): name for name in await processor.categories()}
+        if catalog is not None:
+            catalog["categories"] = known
         if category.casefold() not in known:
             raise _invalid(f"La categoría «{category}» no existe en Firefly.")
         operations["category"] = known[category.casefold()]
@@ -822,6 +842,8 @@ async def _bulk_operations(processor, changes: LedgerBulkSet) -> dict:
         if not budget:
             raise _invalid("El presupuesto no puede estar vacío.")
         known = await _named(processor.firefly.budgets)
+        if catalog is not None:
+            catalog["budgets"] = known
         if budget.casefold() not in known:
             raise _invalid(f"El presupuesto «{budget}» no existe en Firefly.")
         operations["budget"] = known[budget.casefold()]["name"]
@@ -878,14 +900,16 @@ def _apply_operations(draft: LedgerDraft, operations: dict) -> None:
         split.tags += [tag for tag in operations.get("tags_add", ()) if tag not in split.tags]
 
 
-async def _bulk_one(db, processor, firefly_id: str, operations: dict, principal, group_id: str | None) -> LedgerChange | None:
+async def _bulk_one(
+    db, processor, firefly_id: str, operations: dict, principal, group_id: str | None, *, catalog: dict | None = None,
+) -> LedgerChange | None:
     """Apply ``operations`` to one movement; the recorded change, or None when nothing would change."""
     raw = await _fetch(processor, firefly_id)
     before = normalize(raw, processor.zone)
     _require_editable(before)
     draft = _draft_from(before, processor.zone)
     _apply_operations(draft, operations)
-    target = await resolve(processor, draft)
+    target = await resolve(processor, draft, **(catalog or {}))
     target["external_id"] = before["external_id"]
     if _comparable(target) == _comparable(before):
         return None
@@ -912,12 +936,27 @@ async def bulk(db, processor, body: LedgerBulk, principal) -> tuple[str, list[st
     ids = list(dict.fromkeys(value.strip() for value in body.ids))
     if not 1 <= len(ids) <= MAX_BULK:
         raise _invalid(f"Indica entre 1 y {MAX_BULK} movimientos.")
-    operations = await _bulk_operations(processor, body.changes)
+    catalog: dict[str, dict] = {}
+    operations = await _bulk_operations(processor, body.changes, catalog=catalog)
+    missing: list[tuple[str, object]] = []
+    if "budgets" not in catalog:
+        missing.append(("budgets", _named(processor.firefly.budgets)))
+    if "bills" not in catalog:
+        missing.append(("bills", _named(processor.firefly.bills)))
+    if missing:
+        results = await asyncio.gather(*(coro for _, coro in missing), return_exceptions=True)
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+        for (key, _), result in zip(missing, results, strict=True):
+            catalog[key] = result
+    if "categories" not in catalog:
+        catalog["categories"] = {name.casefold(): name for name in await processor.categories()}
     group_id = uuid4().hex
     changed, failed = [], []
     for firefly_id in ids:
         try:
-            if await _bulk_one(db, processor, firefly_id, operations, principal, group_id):
+            if await _bulk_one(db, processor, firefly_id, operations, principal, group_id, catalog=catalog):
                 changed.append(firefly_id)
         except Exception as exc:
             failed.append({"id": firefly_id, "detail": await _isolate(db, exc, "ledger_bulk_item_failed")})

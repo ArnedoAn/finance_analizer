@@ -21,6 +21,8 @@ from datetime import date, timedelta
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, select, update
+from sqlalchemy import inspect as sa_inspect
+from sqlalchemy.orm import defer
 
 from app.core.logging import get_logger
 from app.core.timezone import now_utc
@@ -460,6 +462,7 @@ async def get(session, task_id: int) -> AgentTask:
     task = await session.get(AgentTask, task_id, populate_existing=True)
     if task is None:
         raise AgentError(404, "task_not_found", "La tarea no existe.")
+    task.__dict__.pop("_preloaded_batch", None)
     return task
 
 
@@ -470,11 +473,54 @@ async def _batch_data(session, task: AgentTask) -> dict | None:
     return {"id": batch.id, "status": batch.status, "instruction": batch.instruction, "proposals": await _proposal_count(session, batch.id)}
 
 
-async def public(session, task: AgentTask, *, steps: bool) -> dict:
+async def _preload_batches(session, tasks: list[AgentTask]) -> None:
+    batch_ids = list({task.batch_id for task in tasks if task.batch_id is not None})
+    if not batch_ids:
+        for task in tasks:
+            task._preloaded_batch = (None, None)
+        return
+    batches = {
+        row.id: row
+        for row in (await session.scalars(
+            select(ProposalBatch).where(ProposalBatch.id.in_(batch_ids)).execution_options(populate_existing=True)
+        )).all()
+    }
+    counts = dict((await session.execute(
+        select(Proposal.batch_id, func.count())
+        .where(Proposal.batch_id.in_(batch_ids))
+        .group_by(Proposal.batch_id)
+    )).all())
+    for task in tasks:
+        if task.batch_id is None:
+            task._preloaded_batch = (None, None)
+        else:
+            batch = batches.get(task.batch_id)
+            data = (
+                {
+                    "id": batch.id,
+                    "status": batch.status,
+                    "instruction": batch.instruction,
+                    "proposals": int(counts.get(batch.id, 0)),
+                }
+                if batch is not None
+                else None
+            )
+            task._preloaded_batch = (task.batch_id, data)
+
+
+async def public(session, task: AgentTask, *, steps: bool, report: bool | None = None) -> dict:
+    preloaded = None if steps else task.__dict__.pop("_preloaded_batch", None)
+    if preloaded is not None and preloaded[0] == task.batch_id:
+        batch = preloaded[1]
+    else:
+        batch = await _batch_data(session, task)
+    include_report = steps if report is None else report
+    state = sa_inspect(task, raiseerr=False)
+    raw_report = None if not include_report or (state is not None and "report" in state.unloaded) else task.report
     data = {
         "id": task.id, "kind": task.kind, "instruction": task.instruction, "month": task.month, "status": task.status, "run_now": task.run_now,
-        "window": {"from": task.window_from, "to": task.window_to}, "batch": await _batch_data(session, task), "summary": task.summary,
-        "report": json.loads(task.report) if task.report else None,
+        "window": {"from": task.window_from, "to": task.window_to}, "batch": batch, "summary": task.summary,
+        "report": json.loads(raw_report) if raw_report else None,
         "error": {"code": task.error_code, "detail": task.error} if task.error_code else None,
         "limits": {"max_steps": MAX_STEPS, "max_minutes": MAX_SECONDS // 60, "max_calls": task.max_calls},
         "steps_count": task.steps_count, "calls_used": task.calls_used, "created_at": task.created_at, "started_at": task.started_at,
@@ -487,12 +533,17 @@ async def public(session, task: AgentTask, *, steps: bool) -> dict:
 
 
 async def listing(session, *, status: str | None, limit: int, offset: int) -> tuple[list[AgentTask], int]:
-    query = select(AgentTask)
+    count_query = select(func.count()).select_from(AgentTask)
+    query = select(AgentTask).options(defer(AgentTask.report))
     if status:
+        count_query = count_query.where(AgentTask.status == status)
         query = query.where(AgentTask.status == status)
-    total = await session.scalar(select(func.count()).select_from(query.subquery()))
-    rows = await session.scalars(query.order_by(AgentTask.id.desc()).limit(limit).offset(offset).execution_options(populate_existing=True))
-    return list(rows.all()), int(total or 0)
+    total = await session.scalar(count_query)
+    rows = list((await session.scalars(
+        query.order_by(AgentTask.id.desc()).limit(limit).offset(offset).execution_options(populate_existing=True)
+    )).all())
+    await _preload_batches(session, rows)
+    return rows, int(total or 0)
 
 
 async def cancel(session, task_id: int, principal=None) -> AgentTask:

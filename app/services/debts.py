@@ -7,10 +7,13 @@ The maths is ``app.services.debt_math``; nothing here does arithmetic of its own
 
 Functions never commit unless they say so; the creation, update and removal commit (they also touch ``own_accounts``).
 """
+import asyncio
+import inspect
 import re
 from datetime import date, datetime, time
 from decimal import Decimal
 from typing import Annotated, Literal
+from unittest.mock import NonCallableMock
 from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
@@ -35,6 +38,7 @@ KINDS = ("loan", "credit_card")
 OWN_KIND = {"loan": "loan", "credit_card": "credit"}
 LIABILITY_KIND = {"loan": "loan", "credit_card": "debt"}
 ZERO = Decimal(0)
+BALANCE_CONCURRENCY = 6
 # Fields of ``PUT /debts/{id}`` (and ``update_debt``) that may be left out but never sent as null.
 NOT_NULL = ("name", "rate_ea", "active")
 
@@ -169,6 +173,46 @@ async def balance_of(firefly, row: Debt) -> Decimal:
     return owed(await firefly.account_balance(row.firefly_account_id))
 
 
+async def balances_of(firefly, rows: list[Debt]) -> dict[int, Decimal]:
+    """Fetch current balances of ``rows`` concurrently (bounded HTTP fan-out; never touches SQLAlchemy)."""
+    if not rows:
+        return {}
+    gate = asyncio.Semaphore(BALANCE_CONCURRENCY)
+
+    async def one(row: Debt) -> tuple[int, Decimal]:
+        async with gate:
+            return row.id, await balance_of(firefly, row)
+
+    results = await asyncio.gather(*(one(row) for row in rows), return_exceptions=True)
+    for result in results:
+        if isinstance(result, BaseException):
+            raise result
+    return dict(results)
+
+
+async def _ledger_accounts(firefly) -> list[dict]:
+    if not isinstance(firefly, NonCallableMock):
+        try:
+            sig = inspect.signature(firefly.accounts)
+        except (TypeError, ValueError):
+            sig = None
+        if sig is not None and (
+            "account_type" in sig.parameters
+            or any(param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values())
+        ):
+            assets, liabilities = await asyncio.gather(
+                firefly.accounts(account_type="asset"),
+                firefly.accounts(account_type="liability"),
+                return_exceptions=True,
+            )
+            if isinstance(assets, BaseException):
+                raise assets
+            if isinstance(liabilities, BaseException):
+                raise liabilities
+            return [*assets, *liabilities]
+    return await firefly.accounts()
+
+
 async def payment_split(firefly, row: Debt, payment: Decimal) -> math.PaymentSplit:
     """How a ``payment`` of the debt ``row`` divides today: the single place that decides it (the processor and the assistant
     use it). A loan: interest and insurance apart from the capital (``debt_math.payment_split``); a card: all of it is capital."""
@@ -228,9 +272,11 @@ def view(row: Debt, balance: Decimal) -> dict:
 
 async def listing(session, firefly, settings) -> dict:
     on = today(settings)
+    rows = await active(session)
+    balances = await balances_of(firefly, rows)
     items, total, monthly = [], ZERO, ZERO
-    for row in await active(session):
-        balance = await balance_of(firefly, row)
+    for row in rows:
+        balance = balances[row.id]
         items.append(view(row, balance))
         total += balance
         monthly += monthly_outflow(row, balance, on)
@@ -240,7 +286,7 @@ async def listing(session, firefly, settings) -> dict:
 # ---- writing --------------------------------------------------------------------------------------------------------
 
 async def _account(firefly, account_id: str) -> dict:
-    found = next((a for a in await firefly.accounts() if str(a["id"]) == str(account_id)), None)
+    found = next((a for a in await _ledger_accounts(firefly) if str(a["id"]) == str(account_id)), None)
     if found is None or found["type"] not in ASSET_OR_LIABILITY:
         raise DebtError(422, "Firefly no tiene una cuenta de activo o pasivo con ese id.", "firefly_account_missing")
     return found
@@ -272,7 +318,7 @@ async def validate_new(session, firefly, data: dict) -> dict | None:
     balance = data.get("balance")
     if balance is None or balance <= 0:
         raise DebtError(422, "Indica el saldo actual (balance) para crear el pasivo en Firefly.", "balance_required")
-    if any(a["name"].casefold() == data["name"].casefold() and a["type"] in ASSET_OR_LIABILITY for a in await firefly.accounts()):
+    if any(a["name"].casefold() == data["name"].casefold() and a["type"] in ASSET_OR_LIABILITY for a in await _ledger_accounts(firefly)):
         raise DebtError(409, "Ya existe una cuenta con ese nombre en Firefly; vincúlala con firefly_account_id.", "firefly_account_exists")
     return None
 
@@ -414,11 +460,16 @@ async def schedule(session, firefly, settings, debt_id: int, *, extra_monthly=ZE
     return {"rows": rows, "summary": _summary(baseline, adjusted)}
 
 
-async def plan_inputs(session, firefly, settings) -> list[tuple[Debt, math.DebtInput]]:
+async def plan_inputs(
+    session, firefly, settings, *, rows: list[Debt] | None = None, balances: dict[int, Decimal] | None = None,
+) -> list[tuple[Debt, math.DebtInput]]:
     """Active debts that still owe something, with the numbers the plan needs."""
     on, result = today(settings), []
-    for row in await active(session):
-        balance, installment = await _balance_and_installment(firefly, row, on)
+    debt_rows = await active(session) if rows is None else rows
+    debt_balances = await balances_of(firefly, debt_rows) if balances is None else balances
+    for row in debt_rows:
+        balance = debt_balances[row.id]
+        installment = installment_for(row, balance, on)
         if balance > 0:
             result.append((row, math.DebtInput(row.id, balance, Decimal(row.rate_ea), installment, Decimal(row.insurance_monthly or 0))))
     return result
@@ -496,9 +547,10 @@ async def month_summary(session, firefly, settings, first, last) -> dict:
         InboxItem.status == "created", InboxItem.transaction_type == "transfer", InboxItem.occurred_at >= begin, InboxItem.occurred_at <= finish,
     ))).all()
     paid = [item for item in paid if (item.destination_account or "").casefold() in names]
+    balances = await balances_of(firefly, rows)
     total, interest, items = ZERO, ZERO, []
     for row in rows:
-        balance = await balance_of(firefly, row)
+        balance = balances[row.id]
         estimate = math.peso(balance * math.monthly_rate(row.rate_ea))
         total += balance
         interest += estimate

@@ -6,6 +6,7 @@ that accepts images, zero data retention) and, when it fails or answers somethin
 already lost its metadata (``image_clean``); the model has no tools; its answer is validated field by field and only
 fills a structured result, it never triggers an action. Free text coming back is redacted before anything is stored.
 """
+import asyncio
 import base64
 import json
 import re
@@ -153,6 +154,50 @@ def _collect(usage: dict, body) -> None:
                 usage[name] = usage.get(name, 0) + value
 
 
+_client: httpx.AsyncClient | None = None
+_client_loop: asyncio.AbstractEventLoop | None = None
+_client_factory = None
+
+
+def _acquire_client() -> tuple[httpx.AsyncClient, httpx.AsyncClient | None]:
+    """Return a lazily-initialized shared AsyncClient (and any stale same-loop client to close)."""
+    global _client, _client_loop, _client_factory
+    loop = asyncio.get_running_loop()
+    factory = httpx.AsyncClient
+    if (
+        _client is not None
+        and not getattr(_client, "is_closed", False)
+        and _client_loop is loop
+        and _client_factory is factory
+    ):
+        return _client, None
+    stale = _client if (_client is not None and _client_loop is loop and not getattr(_client, "is_closed", False)) else None
+    _client = factory(timeout=TIMEOUT)
+    _client_loop = loop
+    _client_factory = factory
+    return _client, stale
+
+
+async def close_vision_client() -> None:
+    """Close and clear the shared vision HTTP client (for lifespan shutdown or async test cleanup)."""
+    global _client, _client_loop, _client_factory
+    client, loop = _client, _client_loop
+    _client = _client_loop = _client_factory = None
+    if client is not None and not getattr(client, "is_closed", False) and hasattr(client, "aclose"):
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if loop is None or loop is running:
+            await client.aclose()
+
+
+def reset_vision_client() -> None:
+    """Synchronously clear the shared vision HTTP client reference (for test isolation)."""
+    global _client, _client_loop, _client_factory
+    _client = _client_loop = _client_factory = None
+
+
 async def read_receipt(
     image: bytes, mime: str, categories: list[str], cycle_id: str, today: date, usage: dict | None = None,
     *, settings=None, http: httpx.AsyncClient | None = None,
@@ -165,6 +210,8 @@ async def read_receipt(
     settings = settings or get_settings()
     key = settings.llm_api_key.get_secret_value()
     usage = usage if usage is not None else {}
+    if not key:
+        raise VisionUnavailableError("no configured models")
     content = [
         {"type": "text", "text": json.dumps({
             "categorias_disponibles": [name[:40] for name in categories[:MAX_CATEGORIES]], "fecha_de_hoy": today.isoformat(),
@@ -172,40 +219,36 @@ async def read_receipt(
         {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{base64.b64encode(image).decode('ascii')}"}},
     ]
     errors = []
-    owned = http is None
-    http = http or httpx.AsyncClient(timeout=TIMEOUT)
-    try:
-        if not key:
-            raise VisionUnavailableError("no configured models")
-        for model in VISION_MODELS:
-            usage["calls"] = usage.get("calls", 0) + 1
-            try:
-                response = await http.post(
-                    settings.llm_base_url.rstrip("/") + "/chat/completions",
-                    headers={"Authorization": f"Bearer {key}", "User-Agent": settings.llm_user_agent, "x-opencode-session": cycle_id},
-                    json={"model": model, "temperature": 0, "response_format": {"type": "json_object"},
-                          "messages": [{"role": "system", "content": PROMPT}, {"role": "user", "content": content}]},
-                )
-                response.raise_for_status()
-                body = response.json()
-                _collect(usage, body)
-                raw = body["choices"][0]["message"]["content"]
-                if not isinstance(raw, str):
-                    raise ValueError("Expected JSON message content")
-                raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip(), flags=re.I)
-                parsed = parse_receipt(json.loads(raw), categories, today)
-                usage["model"] = model
-                return parsed, model
-            except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError) as exc:
-                # Never the response body or the prompt: they can echo the receipt.
-                errors.append(f"{model}: {type(exc).__name__}")
-                failed = exc.response if isinstance(exc, httpx.HTTPStatusError) else None
-                error_log.record(
-                    "llm", f"vision {model}", f"Vision request failed ({type(exc).__name__})", exc=exc,
-                    status_code=failed.status_code if failed is not None else None, scrub=(key,),
-                )
-        error_log.record("llm", "vision chain", "Vision chain exhausted: " + ", ".join(errors), exc_type="RuntimeError")
-        raise VisionUnavailableError("Vision chain exhausted: " + ", ".join(errors))
-    finally:
-        if owned:
-            await http.aclose()
+    if http is None:
+        http, stale = _acquire_client()
+        if stale is not None and hasattr(stale, "aclose"):
+            await stale.aclose()
+    for model in VISION_MODELS:
+        usage["calls"] = usage.get("calls", 0) + 1
+        try:
+            response = await http.post(
+                settings.llm_base_url.rstrip("/") + "/chat/completions",
+                headers={"Authorization": f"Bearer {key}", "User-Agent": settings.llm_user_agent, "x-opencode-session": cycle_id},
+                json={"model": model, "temperature": 0, "response_format": {"type": "json_object"},
+                      "messages": [{"role": "system", "content": PROMPT}, {"role": "user", "content": content}]},
+            )
+            response.raise_for_status()
+            body = response.json()
+            _collect(usage, body)
+            raw = body["choices"][0]["message"]["content"]
+            if not isinstance(raw, str):
+                raise ValueError("Expected JSON message content")
+            raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip(), flags=re.I)
+            parsed = parse_receipt(json.loads(raw), categories, today)
+            usage["model"] = model
+            return parsed, model
+        except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError) as exc:
+            # Never the response body or the prompt: they can echo the receipt.
+            errors.append(f"{model}: {type(exc).__name__}")
+            failed = exc.response if isinstance(exc, httpx.HTTPStatusError) else None
+            error_log.record(
+                "llm", f"vision {model}", f"Vision request failed ({type(exc).__name__})", exc=exc,
+                status_code=failed.status_code if failed is not None else None, scrub=(key,),
+            )
+    error_log.record("llm", "vision chain", "Vision chain exhausted: " + ", ".join(errors), exc_type="RuntimeError")
+    raise VisionUnavailableError("Vision chain exhausted: " + ", ".join(errors))

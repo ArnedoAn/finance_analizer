@@ -19,7 +19,7 @@ from sqlalchemy import select, text
 from app.api.routers.common import PUBLIC_ITEM_FIELDS, item_data
 from app.core.config import Settings
 from app.core.timezone import now_utc
-from app.db.models import InboxItem
+from app.db.models import InboxEvent, InboxItem
 from app.security import crypto
 from app.security.crypto import (
     UNDECRYPTABLE_TEXT,
@@ -572,6 +572,19 @@ async def test_purge_deletes_raw_text_after_30_days_in_every_status(db, service)
     for status in STATUSES:
         assert kept[f"{status}-old"] is None, status
         assert kept[f"{status}-fresh"] == "Pagaste $12.000", status
+
+
+async def test_purge_deletes_the_sealed_text_kept_for_an_approval_undo_after_retention(db, service):
+    item = InboxItem(source="email", source_ref="sealed", sender="a@b.co", status="created", raw_text="x")
+    db.add(item)
+    await db.flush()
+    db.add(InboxEvent(inbox_id=item.id, action="assistant_raw:1", detail="sealed", created_at=now_utc() - timedelta(days=31)))
+    db.add(InboxEvent(inbox_id=item.id, action="assistant_raw:2", detail="sealed", created_at=now_utc() - timedelta(days=29)))
+    db.add(InboxEvent(inbox_id=item.id, action="approved", created_at=now_utc() - timedelta(days=31)))
+    await db.commit()
+    await service._purge()
+    left = sorted((await db.execute(select(InboxEvent.action))).scalars().all())
+    assert left == ["approved", "assistant_raw:2"]
 
 
 def test_p2p_counterparties_of_the_security_review_are_masked():

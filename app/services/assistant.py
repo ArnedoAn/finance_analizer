@@ -5,7 +5,7 @@ Creating a proposal never touches the ledger. ``apply_proposals`` (run in the ba
 validation and the audit trail are identical to a manual correction. Functions commit their own work; apply and
 revert report per-proposal failures instead of aborting the whole batch.
 """
-from datetime import UTC, timedelta
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Annotated, Literal
 
@@ -26,8 +26,10 @@ from app.core.timezone import now_utc
 from app.db.models import InboxEvent, InboxItem
 from app.db.models_assistant import AssistantRun, Proposal, ProposalBatch
 from app.models.schemas import ManualTransaction
+from app.security import crypto
+from app.security.redaction import redact
 from app.services import assistant_actions as actions
-from app.services import audit, ledger
+from app.services import audit, ledger, rules
 from app.services.assistant_errors import AssistantError
 
 logger = get_logger(__name__)
@@ -41,11 +43,17 @@ CLAIM_TIMEOUT = timedelta(minutes=10)
 # What a proposal says when an apply was cut short (cancelled, server restarted); it can be approved again.
 INTERRUPTED = "Se interrumpió antes de terminar; aplica de nuevo"
 EDIT_FIELDS = frozenset({"category", "merchant", "description", "firefly_account", "destination_account", "occurred_at", "amount", "transaction_type", "tags"})
-ALLOWED_FIELDS = EDIT_FIELDS | {"void", "split"}
+ALLOWED_FIELDS = EDIT_FIELDS | {"void", "split", "approve"}
+# Corrections of an ``approve`` proposal that make it risky.
+APPROVE_RISKY_KEYS = frozenset({"amount", "firefly_account", "destination_account", "transaction_type"})
 RISKY_FIELDS = frozenset({"amount", "void", "split", "transaction_type", "firefly_account", "destination_account", "occurred_at"})
 # Fields whose previous value may be empty and still be restored (to empty).
 RESTORABLE_EMPTY = frozenset({"category", "description", "tags"})
 LEDGER_STATUSES = frozenset({"created", "needs_review"})
+# The full text of an approved e-mail (approval compacts it) is kept sealed in an inbox event, ``assistant_raw:<proposal id>``, until the undo.
+RAW_EVENT = "assistant_raw"
+# What an approval that does not end ``created`` puts back, besides the corrected values.
+PENDING_STATE = ("status", "review_reason", "method", "last_error", "next_attempt_at", "duplicate_of_id")
 
 _Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=255)]
 _Money = Annotated[Decimal, Field(gt=0, max_digits=12, decimal_places=2)]
@@ -84,6 +92,15 @@ def _normalize(field: str, value):
         if value is not None and value is not True:
             raise AssistantError(422, "validation_error", "Invalid new_value for void: use null or true")
         return None
+    if field == "approve":
+        if value is None:
+            return {}
+        if not isinstance(value, dict):
+            raise AssistantError(422, "validation_error", "Invalid new_value for approve: use an object of corrections")
+        unknown = sorted(str(key) for key in value if key not in EDIT_FIELDS)
+        if unknown:
+            raise AssistantError(422, "validation_error", f"Invalid new_value for approve: unknown corrections {unknown}")
+        return {key: _normalize(key, entry) for key, entry in value.items()}
     try:
         parsed = _VALUE_TYPES[field].validate_python(value)
     except ValidationError as exc:
@@ -103,9 +120,16 @@ def _normalize(field: str, value):
     return parsed
 
 
+def _is_risky(field: str, value) -> bool:
+    """An approval is risky when its corrections change the money, the accounts or the type."""
+    if field == "approve":
+        return not APPROVE_RISKY_KEYS.isdisjoint(value)
+    return field in RISKY_FIELDS
+
+
 def current_value(item, field: str):
     """The item's present value for ``field`` in the same JSON form ``_normalize`` produces."""
-    if field == "void":
+    if field in {"void", "approve"}:
         return item.status
     if field in {"amount", "split"}:
         return _money(item.amount) if item.amount is not None else None
@@ -209,6 +233,8 @@ async def add_proposal(session, batch, *, target_id: int, field: str, new_value,
         raise AssistantError(404, "not_found", "Inbox item not found")
     if not batch.window_from <= item.occurred_at <= batch.window_to:
         raise AssistantError(422, "outside_window", "The target item is outside the batch window")
+    if field == "approve":
+        _require_pending(item)
     value = _normalize(field, new_value)
     if field == "split":
         if item.amount is None:
@@ -217,7 +243,7 @@ async def add_proposal(session, batch, *, target_id: int, field: str, new_value,
             raise AssistantError(422, "validation_error", "Split parts must add up to the original amount")
     proposal = Proposal(
         batch_id=batch.id, target_id=item.id, field=field, old_value=current_value(item, field), new_value=value,
-        reason=reason.strip(), risky=field in RISKY_FIELDS, status="proposed",
+        reason=reason.strip(), risky=_is_risky(field, value), status="proposed",
     )
     return await _store(session, proposal, {"batch_id": batch.id, "target_id": item.id, "field": field, "risky": proposal.risky}, principal)
 
@@ -322,21 +348,30 @@ def _require_created(item, verb: str):
     raise AssistantError(409, "conflict", f"An item in status {item.status} cannot be {verb}")
 
 
+def _require_pending(item):
+    if item.status != "needs_review":
+        raise AssistantError(409, "conflict", f"An item in status {item.status} cannot be approved: only items pending review can")
+
+
 def _check_applicable(item, field: str):
-    """Edits and splits only touch ``created`` items; ``void`` also accepts ``needs_review`` (a rejection)."""
+    """Edits and splits only touch ``created`` items, an approval only ``needs_review`` ones; ``void`` accepts both (a rejection)."""
     if field == "void":
         if item.status not in LEDGER_STATUSES:
             raise AssistantError(409, "conflict", f"An item in status {item.status} cannot be voided")
+    elif field == "approve":
+        _require_pending(item)
     else:
         _require_created(item, "split" if field == "split" else "edited")
 
 
 def _already_effective(item, proposal) -> bool:
-    """Whether a reclaimed proposal's work already reached the item (the worker died before the final commit)."""
+    """Whether a proposal's work already reached the item (a reclaimed one whose worker died before the final commit; an approval also when the owner approved it first)."""
     if proposal.field == "void":
         return item.status in {"voided", "rejected"}
     if proposal.field == "split":
         return item.status == "voided"
+    if proposal.field == "approve":
+        return item.status == "created" and all(current_value(item, key) == value for key, value in proposal.new_value.items())
     return current_value(item, proposal.field) == proposal.new_value
 
 
@@ -385,7 +420,7 @@ async def _claim(session, proposal_id: int) -> bool:
     return result.rowcount == 1
 
 
-async def _apply_one(processor, proposal_id: int, principal, *, resumed: bool):
+async def _apply_one(processor, proposal_id: int, principal, *, resumed: bool, mode: str):
     session = processor.session
     proposal = await session.get(Proposal, proposal_id, populate_existing=True)
     result = None
@@ -416,7 +451,7 @@ async def active_run(session, batch_id: int) -> AssistantRun | None:
     return await session.scalar(query)
 
 
-async def prepare_apply(session, batch_id: int, *, approved_ids: list[int], discard_others: bool) -> list[int]:
+async def prepare_apply(session, batch_id: int, *, approved_ids: list[int], discard_others: bool, mode: str = "manual") -> list[int]:
     """Validate an ``apply`` request and return the approved ids in the order they run.
 
     Phases run in order (creations, renames and limits, everything else, deletions); the order of ``approved_ids``
@@ -430,7 +465,9 @@ async def prepare_apply(session, batch_id: int, *, approved_ids: list[int], disc
     missing = [pid for pid in ids if pid not in known]
     if missing:
         raise AssistantError(422, "validation_error", f"Proposals not in this batch: {missing}")
-    if len(ids) > 1 and any(known[pid].risky for pid in ids):
+    # A risky proposal is confirmed on its own, except in the owner's «Aprobar automáticamente» mode (decision 2026-12-02):
+    # there the owner already accepted every proposal of the batch, and each one stays undoable with the batch.
+    if mode != "auto" and len(ids) > 1 and any(known[pid].risky for pid in ids):
         raise AssistantError(422, "risky_requires_single", "A risky proposal (amount, void, split, type, accounts, date or a deletion) must be applied on its own")
     # Stable: what others name (a new category or budget) exists before they run; deletions go last.
     ids.sort(key=lambda pid: actions.rank(known[pid].field))
@@ -470,6 +507,15 @@ async def finish_batch(session, batch_id: int) -> None:
     _refresh_status(batch, await proposals_of(session, batch_id))
 
 
+async def audit_proposals(session, ids: list[int]) -> list[dict]:
+    """What an apply run was asked to do, compactly, for its audit entry: ``[{id, field, target_id | target_ref, risky}]``."""
+    rows = (await session.scalars(select(Proposal).where(Proposal.id.in_(ids)).order_by(Proposal.id))).all()
+    return [
+        {"id": row.id, "field": row.field, **({"target_id": row.target_id} if row.target_id is not None else {"target_ref": row.target_ref}), "risky": row.risky}
+        for row in rows
+    ]
+
+
 async def _fail_interrupted(session, proposal_id: int) -> None:
     try:
         await _fail(session, Proposal, proposal_id, status="failed", error=INTERRUPTED, applied_at=None)
@@ -477,7 +523,7 @@ async def _fail_interrupted(session, proposal_id: int) -> None:
         logger.error("assistant_apply_unmark_failed", proposal_id=proposal_id)
 
 
-async def apply_proposals(processor, ids: list[int], principal, record) -> None:
+async def apply_proposals(processor, ids: list[int], principal, record, *, mode: str = "manual") -> None:
     """Apply the approved proposals one by one through the normal review path (the body of a background run).
 
     ``record(proposal_id, error)`` is awaited after each one (``error`` is None when it ended up applied), so the run's
@@ -510,7 +556,7 @@ async def apply_proposals(processor, ids: list[int], principal, record) -> None:
                 await record(pid, "Proposal is being applied by another request" if status == "applying" else f"Proposal is {status}")
             continue
         try:
-            await _apply_one(processor, pid, principal, resumed=resumed)
+            await _apply_one(processor, pid, principal, resumed=resumed, mode=mode)
         except Exception as exc:
             logger.warning("assistant_apply_failed", proposal_id=pid, error_type=type(exc).__name__)
             detail = _public_error(exc)
@@ -560,6 +606,8 @@ async def _revert_item_change(processor, proposal, principal):
         raise AssistantError(404, "not_found", "Inbox item not found")
     if proposal.field == "void":
         await _restore_original(processor, item, proposal, principal)
+    elif proposal.field == "approve":
+        await _revert_approve(processor, item, proposal, principal)
     elif proposal.field == "split":
         await _restore_original(processor, item, proposal, principal)
         for number in range(1, len(proposal.new_value) + 1):

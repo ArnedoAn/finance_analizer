@@ -242,15 +242,25 @@ async def discard_ai_suggestion(suggestion_id: int, db: DB, principal: ReviewPri
 
 
 @router.get("/inbox/{item_id}")
-async def inbox_detail(item_id: int, db: DB, principal: ReadPrincipal, include_raw: bool = False, compact: bool = False):
+async def inbox_detail(
+    item_id: int, db: DB, principal: ReadPrincipal, include_raw: bool = False, compact: bool = False,
+    view: Literal["assistant"] | None = None,
+):
+    """``view=assistant`` adds ``raw_text_original`` (credentials masked, nothing else) for resolving a pending item: review scope, ``needs_review`` items only."""
+    if view and include_raw:
+        raise HTTPException(422, detail={"detail": "view=assistant no se combina con include_raw: el texto original ya llega sin credenciales.", "code": "validation_error"})
     if include_raw and not principal.allows("review"):
         raise HTTPException(403, "include_raw requires review scope")
+    if view and not principal.allows("review"):
+        raise HTTPException(403, "view=assistant requires review scope")
     item = await get_item(db, item_id)
-    if include_raw:
+    if view and item.status != "needs_review":
+        raise HTTPException(409, detail={"detail": "The original text is only available for items pending review", "code": "not_pending"})
+    if include_raw or view:
         # The read itself is audited (never its content).
-        await audit.record(db, action="inbox.raw_view", target_type="inbox_item", target_id=item.id, principal=principal)
+        await audit.record(db, action="inbox.raw_view", target_type="inbox_item", target_id=item.id, detail={"view": "assistant"} if view else None, principal=principal)
         await db.commit()
-    return item_data(item, redacted_raw=True, include_raw=include_raw, compact_raw=compact)
+    return item_data(item, redacted_raw=True, include_raw=include_raw, compact_raw=compact, assistant_raw=bool(view))
 
 
 @router.post("/inbox/{item_id}/reprocess")

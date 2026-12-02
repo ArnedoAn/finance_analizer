@@ -1124,12 +1124,14 @@ class Processor:
                 logger.error("alert_check_failed", check=check.__name__, error_type=type(exc).__name__)
 
     async def _purge(self):
-        from sqlalchemy import update
+        from sqlalchemy import delete, update
         # Raw text and the title derived from it (e-mail subject, notification title, manual description) live
         # RAW_TEXT_RETENTION_DAYS in every status (contract section 10); only rows that still hold text are touched.
         cutoff = _now() - timedelta(days=self.settings.raw_text_retention_days)
         await self.session.execute(update(InboxItem).where(InboxItem.created_at < cutoff, InboxItem.raw_text.is_not(None)).values(raw_text=None))
         await self.session.execute(update(InboxItem).where(InboxItem.created_at < cutoff, InboxItem.subject_or_title != "").values(subject_or_title=""))
+        # The sealed full text an assistant approval keeps for its undo (``assistant_raw:<proposal id>``) follows the same retention.
+        await self.session.execute(delete(InboxEvent).where(InboxEvent.action.like("assistant_raw:%"), InboxEvent.created_at < cutoff))
         await error_log.purge(self.session)
         await statement_store.purge(self.session)
 

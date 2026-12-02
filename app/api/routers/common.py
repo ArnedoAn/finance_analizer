@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.dependencies import get_db, get_processor
 from app.db.repositories import InboxRepository
+from app.security.credentials import strip_credentials
 from app.security.redaction import redact
 from app.services import descriptions
 from app.services.processor import Processor
@@ -156,7 +157,7 @@ def compact_excerpt(text, item):
     return excerpt, _SPACES.sub(" ", excerpt) != _SPACES.sub(" ", text.strip())
 
 
-def item_data(item, *, redacted_raw=False, include_raw=False, compact_raw=False):
+def item_data(item, *, redacted_raw=False, include_raw=False, compact_raw=False, assistant_raw=False):
     """Public inbox view and the ONLY exit point of inbox item data towards API responses.
 
     ``subject_or_title``, ``description``, ``review_reason``, ``last_error`` and ``sender`` can quote the
@@ -164,7 +165,9 @@ def item_data(item, *, redacted_raw=False, include_raw=False, compact_raw=False)
     ``redact`` here unless ``include_raw`` is set, which only review-scoped callers (``review`` scope, see
     ``routers/inbox.py``) may do. ``review_reason`` and ``last_error`` are also cut to 300 characters in every
     case. ``redacted_raw`` adds ``raw_text_redacted``; ``include_raw`` adds the unredacted ``raw_text``. ``compact_raw`` (with
-    ``redacted_raw``) swaps ``raw_text_redacted`` for its compact extract and adds ``raw_text_truncated``; it never touches ``raw_text``.
+    ``redacted_raw``) swaps ``raw_text_redacted`` for its compact extract and adds ``raw_text_truncated``; it never touches ``raw_text``. ``assistant_raw`` adds
+    ``raw_text_original``: the raw text with credentials (codes, passwords, tokens, card/account numbers beyond their last four)
+    masked and nothing else; only the inbox router's review-scoped, ``needs_review``-only assistant view may ask for it.
     New routers must build item payloads with this function, never with ``getattr`` on the model.
     """
     data = {name: getattr(item, name) for name in PUBLIC_ITEM_FIELDS}
@@ -186,4 +189,6 @@ def item_data(item, *, redacted_raw=False, include_raw=False, compact_raw=False)
             data["raw_text_redacted"], data["raw_text_truncated"] = compact_excerpt(data["raw_text_redacted"], item)
     if include_raw:
         data["raw_text"] = item.raw_text
+    if assistant_raw:
+        data["raw_text_original"] = strip_credentials(item.raw_text)
     return data

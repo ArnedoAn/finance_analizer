@@ -32,9 +32,11 @@ import unicodedata
 
 from app.security.sensitive_codes import (
     CODE_WINDOW,
+    TOKEN_WINDOW,
     credential_labels,
     credential_spans,
     digit_code_spans,
+    mixed_token_spans,
 )
 
 # --- National IDs (only next to a label: a bare "79.123.456" is indistinguishable from an amount) ---
@@ -59,6 +61,7 @@ _SHORT_URL = re.compile(
 )
 _URL_TRAILING = ".,;:!?)]}"
 _TOKEN_SEGMENT = re.compile(r"(?=[\w~%+-]*\d)(?=[\w~%+-]*[^\W\d_])[\w~%+-]{6,}|[\w~%+-]{24,}")
+_PAIR_VALUE = re.compile(r"(?<==)[^&;]+")
 
 # --- Contact data ---
 _EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
@@ -161,6 +164,32 @@ def _redact_urls(text: str) -> str:
     return _URL.sub(lambda m: _mask_url(m.group(), always=False), text)
 
 
+def _mask_url_parts(url: str, *, always: bool) -> str:
+    """``url`` with its secret parts replaced by ``[CODIGO]``; the host and ordinary path words stay."""
+    core = url.rstrip(_URL_TRAILING)
+    if not (always or _url_has_secret(core)):
+        return url
+    head, hash_sep, fragment = core.partition("#")
+    base, query_sep, query = head.partition("?")
+    scheme, scheme_sep, rest = base.partition("://")
+    if not scheme_sep:
+        scheme, rest = "", base
+    host, slash, path = rest.partition("/")
+    if "@" in host:
+        host = "[CODIGO]@" + host.rpartition("@")[2]
+    segments = ["[CODIGO]" if segment and (always or _TOKEN_SEGMENT.fullmatch(segment)) else segment for segment in path.split("/")]
+    path = _PAIR_VALUE.sub("[CODIGO]", "/".join(segments))
+    query = _PAIR_VALUE.sub("[CODIGO]", re.sub(r"[^&;]+", lambda m: m.group() if "=" in m.group() else "[CODIGO]", query))
+    return scheme + scheme_sep + host + slash + path + query_sep + query + hash_sep + ("[CODIGO]" if fragment else "") + url[len(core):]
+
+
+def mask_url_secrets(text: str) -> str:
+    """Replace only the secret part of the URLs that carry one (token-like path segments, query and fragment values,
+    user info, shortener codes) by ``[CODIGO]``; the same URL check as ``redact``, which hides the whole URL instead."""
+    text = _SHORT_URL.sub(lambda m: _mask_url_parts(m.group(), always=True), text)
+    return _URL.sub(lambda m: _mask_url_parts(m.group(), always=False), text)
+
+
 def _fold(text: str) -> str:
     """Lowercase and strip accents one character at a time so offsets match the original text."""
     return "".join(unicodedata.normalize("NFD", char)[0].lower()[:1] for char in text)
@@ -197,9 +226,11 @@ def _replace_spans(text: str, spans, placeholder: str) -> str:
 def _redact_codes(text: str) -> str:
     folded = _fold(text)
     spans = []
-    for label in credential_labels(folded):
+    for label in credential_labels(folded, strict=strict):
         low, high = max(0, label.start() - CODE_WINDOW), min(len(folded), label.end() + CODE_WINDOW)
         spans.extend(span for span in digit_code_spans(folded, low, high) if _is_plain_code(folded, span))
+        if strict:
+            spans.extend(mixed_token_spans(folded, label.end(), min(len(folded), label.end() + TOKEN_WINDOW)))
     spans.extend(credential_spans(folded))
     return _replace_spans(text, spans, "[CODIGO]")
 
@@ -304,7 +335,7 @@ def redact_identifiers(text: str | None) -> str | None:
         return None
     text = _redact_urls(text)
     text = _redact_ids(text)
-    text = _redact_codes(text)
+    text = redact_codes(text)
     text = _EMAIL.sub("[EMAIL]", text)
     text = _MASKED.sub(lambda m: "[CUENTA-" + m.group(1) + "]", text)
     text = _CARD.sub(_last4, text)

@@ -5,7 +5,7 @@ as the flat ``{"detail", "code"}`` body of contract section 14. ``409 apply_runn
 running ``run``, so it is answered directly.
 """
 from contextlib import contextmanager
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Header, HTTPException, Query, Response
 from fastapi.encoders import jsonable_encoder
@@ -52,6 +52,8 @@ class ApplyBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     approved_ids: list[int] = Field(default_factory=list, max_length=assistant.MAX_PROPOSALS)
     discard_others: bool = False
+    # ``auto`` is the owner's «Aprobar automáticamente» mode: the apply is the same, the audit entry says it was automatic.
+    mode: Literal["manual", "auto"] = "manual"
 
 
 @contextmanager
@@ -140,7 +142,7 @@ async def apply_batch(
         try:
             run, launch = await assistant_runs.start(
                 db, service, get_db_session, batch_id, approved_ids=body.approved_ids, discard_others=body.discard_others, principal=principal,
-                idempotency_key=idempotency_key or None,
+                idempotency_key=idempotency_key or None, mode=body.mode,
             )
         except assistant_runs.ApplyRunningError as exc:
             content = {"detail": "Ya se está aplicando este lote; espera a que termine.", "code": "apply_running", "run": assistant_runs.public(exc.run)}

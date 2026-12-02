@@ -60,18 +60,19 @@ async def _by_key(session, batch_id: int, key: str) -> AssistantRun | None:
 
 async def start(
     session, processor: Processor, session_factory, batch_id: int, *, approved_ids: list[int], discard_others: bool, principal, idempotency_key: str | None = None,
+    mode: str = "manual",
 ) -> tuple[AssistantRun, Callable[[], None] | None]:
     """Validate and record a run. Returns ``(run, launch)``; ``launch()`` starts the work and is None when the key already had a run.
 
     ``AssistantError`` for what ``assistant.prepare_apply`` rejects, ``ApplyRunningError`` when a different request is
     still applying the batch. The caller composes its response first and then calls ``launch()``, so the response always
-    shows the run as it was created, whatever the task does next.
+    shows the run as it was created, whatever the task does next. ``mode`` (``manual`` or ``auto``) is recorded in the run's audit entry.
     """
     async with _start_lock:
         await assistant.get_batch(session, batch_id)
         if idempotency_key and (known := await _by_key(session, batch_id, idempotency_key)) is not None:
             return known, None
-        ids = await assistant.prepare_apply(session, batch_id, approved_ids=approved_ids, discard_others=discard_others)
+        ids = await assistant.prepare_apply(session, batch_id, approved_ids=approved_ids, discard_others=discard_others, mode=mode)
         if (running := await assistant.active_run(session, batch_id)) is not None:
             raise ApplyRunningError(running)
         discarded = await assistant.discard_rest(session, batch_id, ids) if discard_others else []
@@ -81,7 +82,7 @@ async def start(
     run_id = run.id
 
     def launch() -> None:
-        task = asyncio.get_running_loop().create_task(_runner(session_factory, processor, run_id, batch_id, ids, principal))
+        task = asyncio.get_running_loop().create_task(_runner(session_factory, processor, run_id, batch_id, ids, principal, mode))
         _tasks.add(task)
         task.add_done_callback(_tasks.discard)
 
@@ -111,44 +112,47 @@ async def _record(session, run_id: int, proposal_id: int, error: str | None) -> 
     await session.commit()
 
 
-async def _audit(session, run: AssistantRun, principal) -> None:
+async def _audit(session, run: AssistantRun, principal, mode: str | None) -> None:
     detail = {"run_id": run.id, "status": run.status, "applied": run.applied, "failed": [entry["id"] for entry in run.failed], "discarded": run.discarded}
+    detail["proposals"] = await assistant.audit_proposals(session, run.approved_ids)
     if run.idempotency_key:
         detail["idempotency_key"] = run.idempotency_key
+    if mode:
+        detail["mode"] = mode
     await audit.record(session, action="assistant.apply", target_type="batch", target_id=run.batch_id, detail=detail, principal=principal)
 
 
-async def _close(session, run: AssistantRun, status: str, principal, *, detail: str | None = None) -> None:
+async def _close(session, run: AssistantRun, status: str, principal, mode: str | None, *, detail: str | None = None) -> None:
     """End ``run``: whatever it did not reach is reported as failed with ``detail``, the batch status is refreshed and the audit entry written."""
     if detail is not None:
         reached = {*run.applied, *(entry["id"] for entry in run.failed)}
         run.failed = [*run.failed, *({"id": pid, "detail": detail} for pid in run.approved_ids if pid not in reached)]
     run.status, run.finished_at = status, now_utc()
     await assistant.finish_batch(session, run.batch_id)
-    await _audit(session, run, principal)
+    await _audit(session, run, principal, mode)
     await session.commit()
 
 
-async def _runner(session_factory, processor: Processor, run_id: int, batch_id: int, ids: list[int], principal) -> None:
+async def _runner(session_factory, processor: Processor, run_id: int, batch_id: int, ids: list[int], principal, mode: str) -> None:
     try:
         async with session_factory() as session:
             worker = Processor(session, processor.firefly, processor.llm, settings=processor.settings)
-            await assistant.apply_proposals(worker, ids, principal, partial(_record, session, run_id))
-            await _close(session, await session.get(AssistantRun, run_id, populate_existing=True), "done", principal)
+            await assistant.apply_proposals(worker, ids, principal, partial(_record, session, run_id), mode=mode)
+            await _close(session, await session.get(AssistantRun, run_id, populate_existing=True), "done", principal, mode)
     except BaseException as exc:
         logger.error("assistant_run_failed", run_id=run_id, error_type=type(exc).__name__)
-        await _abort(session_factory, run_id, principal)
+        await _abort(session_factory, run_id, principal, mode)
         if not isinstance(exc, Exception):
             raise  # a cancellation must reach the task
 
 
-async def _abort(session_factory, run_id: int, principal) -> None:
+async def _abort(session_factory, run_id: int, principal, mode: str) -> None:
     try:
         async with session_factory() as session:
             await session.rollback()
             run = await session.get(AssistantRun, run_id, populate_existing=True)
             if run is not None and run.status == "running":
-                await _close(session, run, "failed", principal, detail=assistant.INTERRUPTED)
+                await _close(session, run, "failed", principal, mode, detail=assistant.INTERRUPTED)
     except Exception as exc:
         logger.error("assistant_run_abort_failed", run_id=run_id, error_type=type(exc).__name__)
 
@@ -160,7 +164,7 @@ async def recover_orphans(session) -> int:
         proposals = (await session.scalars(select(Proposal).where(Proposal.id.in_(run.approved_ids), Proposal.status == "applying").execution_options(populate_existing=True))).all()
         for proposal in proposals:
             proposal.status, proposal.error, proposal.applied_at = "failed", RESTARTED, None
-        await _close(session, run, "failed", None, detail=RESTARTED)
+        await _close(session, run, "failed", None, None, detail=RESTARTED)  # the mode of a run lost with its process is unknown
         logger.warning("assistant_run_orphaned", run_id=run.id, batch_id=run.batch_id)
     await session.commit()
     return len(runs)

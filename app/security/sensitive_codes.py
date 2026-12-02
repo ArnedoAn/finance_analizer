@@ -13,6 +13,11 @@ _LABEL = re.compile(
 )
 _DIGITS = re.compile(r"(?<!\w)\d{4,8}(?!\w)")
 CODE_WINDOW = 80
+# The assistant's view of an original message (``strict``) also masks any letter-digit token of 6+ characters this close after a label.
+TOKEN_WINDOW = 60
+_MIXED_TOKEN = re.compile(
+    r"(?<![\[\w])(?=[a-z0-9!@#$%&*+_-]*\d)(?=[a-z0-9!@#$%&*+_-]*[a-z])[a-z0-9][a-z0-9!@#$%&*+_-]{4,}[a-z0-9]"
+)
 
 # One-time codes typed in groups ("123 456", "123-456", "1234 5678"), also with NBSP / narrow NBSP.
 # Not preceded/followed by anything that would make the run a date, an amount or a longer number.
@@ -62,12 +67,13 @@ _PRESENTED = re.compile(
 _SENTENCE_END = ".!?\n"
 
 
-def credential_labels(value: str):
+def credential_labels(value: str, *, strict: bool = False):
     """The labels of the folded ``value`` that can introduce a credential.
 
     «código QR» is not one, and neither is a label inside a sentence that only WARNS about codes unless that sentence
     also presents a code as the owner's. Everything else stays: the bias is to treat a real OTP as sensitive.
-    ``redaction`` uses the same function, so detection and masking cannot drift apart.
+    ``strict`` (the assistant's view of an original message) drops the warning exemption: «No compartas este código
+    con nadie: 482913» still holds a code. ``redaction`` uses the same function, so detection and masking cannot drift apart.
     """
     for label in _LABEL.finditer(value):
         if re.match(r"\s*qr\b", value[label.end():label.end() + 8]) or value[:label.start()].endswith("qr "):
@@ -76,7 +82,7 @@ def credential_labels(value: str):
         stops = [value.find(char, label.end()) for char in _SENTENCE_END]
         end = min((stop for stop in stops if stop != -1), default=len(value))
         sentence = value[start:end]
-        if _WARNING.search(sentence) and not _PRESENTED.search(sentence):
+        if not strict and _WARNING.search(sentence) and not _PRESENTED.search(sentence):
             continue
         yield label
 
@@ -97,6 +103,11 @@ def digit_code_spans(value: str, start: int = 0, end: int | None = None) -> list
         if not any(low <= match.start() and match.end() <= high for low, high in grouped):
             spans.append(match.span())
     return sorted(spans)
+
+
+def mixed_token_spans(value: str, start: int, end: int) -> list[tuple[int, int]]:
+    """Spans of letter-digit tokens of 6+ characters in the folded ``value[start:end]`` (never a ``[CUENTA-1234]`` placeholder)."""
+    return [match.span() for match in _MIXED_TOKEN.finditer(value, start, end)]
 
 
 def credential_spans(value: str) -> list[tuple[int, int]]:

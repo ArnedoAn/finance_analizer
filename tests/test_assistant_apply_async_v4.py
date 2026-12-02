@@ -265,3 +265,12 @@ async def test_validation_still_answers_before_any_run_and_discarding_is_immedia
     assert state["status"] == "applied" and state["run"]["applied"] == ids[:1]
     audit = (await db.scalars(select(Audit).where(Audit.action == "assistant.apply"))).one()
     assert audit.detail["discarded"] == [ids[1], risky["id"]] and audit.detail["applied"] == ids[:1]
+
+
+async def test_the_automatic_mode_applies_a_risky_proposal_together_with_the_rest(client, world):
+    batch_id, ids, _ = await edits(client, world, 2)
+    risky = await act(client, batch_id, "ledger_delete", world.movement("Viejo", hours=5))
+    response = await start_apply(client, batch_id, [*ids, risky["id"]], mode="auto")
+    assert response.status_code == 202
+    state = await finish(client, batch_id)
+    assert state["run"]["status"] == "done" and sorted(state["run"]["applied"]) == sorted([*ids, risky["id"]])

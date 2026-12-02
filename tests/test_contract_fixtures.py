@@ -388,6 +388,7 @@ async def test_every_analyzer_endpoint_matches_its_contract_fixture(client, serv
     assert unparsed["items"]
     await rec.call("get_inbox_item", "GET", f"/inbox/{ids.rappi.id}", reviewer)
     await rec.call("get_inbox_item_raw", "GET", f"/inbox/{ids.rappi.id}", reviewer, params={"include_raw": "true"})
+    await rec.call("get_inbox_item_assistant", "GET", f"/inbox/{ids.rappi.id}", reviewer, params={"view": "assistant"})
     suggestions = await rec.call("get_suggestions", "GET", f"/inbox/{ids.rappi.id}/suggestions", reviewer)
     assert suggestions["categories"]
 
@@ -497,7 +498,7 @@ async def test_every_analyzer_endpoint_matches_its_contract_fixture(client, serv
 
     firefly.update_transaction.side_effect = slow_firefly
     accepted = await rec.call(
-        "apply_batch", "POST", f"{batch_url}/apply", {**reviewer, "Idempotency-Key": "apply-contract-1"}, status=202, json={"approved_ids": approved},
+        "apply_batch", "POST", f"{batch_url}/apply", {**reviewer, "Idempotency-Key": "apply-contract-1"}, status=202, json={"approved_ids": approved, "mode": "auto"},
     )
     assert accepted["run"]["status"] == "running" and accepted["run"]["approved_ids"] == approved and accepted["run"]["pending"] == approved, accepted
     await asyncio.wait_for(inside.wait(), 5)
@@ -523,9 +524,11 @@ async def test_every_analyzer_endpoint_matches_its_contract_fixture(client, serv
             {"target_id": ids.d1_first.id, "field": "category", "new_value": "Alimentación", "reason": "TIENDA D1 vende alimentos"},
             {"target_id": ids.history_first.id, "field": "category", "new_value": "Transporte", "reason": "Fuera de la ventana del lote"},
             {"field": "create_category", "target_ref": None, "new_value": "Gimnasio", "reason": "Para los gastos del gimnasio"},
+            {"target_id": unknown_id, "field": "approve", "new_value": {"category": "Alimentación"}, "reason": "Es un comercio de comida"},
         ]},
     )
-    assert (bulk["created"], bulk["failed"]) == (2, 1) and bulk["items"][1]["error"]["code"] == "outside_window", bulk
+    assert (bulk["created"], bulk["failed"]) == (3, 1) and bulk["items"][1]["error"]["code"] == "outside_window", bulk
+    assert bulk["items"][3]["proposal"]["field"] == "approve" and bulk["items"][3]["proposal"]["risky"] is False, bulk
 
     # -- Alerts, rules, flags and audit ----------------------------------------------------------------------------------
     await rec.call("ack_alert", "POST", f"/alerts/{alerts['items'][0]['id']}/ack", reviewer)
